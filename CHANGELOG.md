@@ -1,5 +1,10 @@
 # Changelog — Portfolio Lab
 
+## 2026-11-29 — Look-through renders from a daily holdings snapshot when live Yahoo fails
+- The look-through section showed 0% holdings coverage whenever Yahoo rate-limited Streamlit Cloud's IPs (HTTP 429): SPY/QQQ came back empty even though they publish holdings, and the 24h cache then pinned the failure for a day. It now falls back to `data/latest_holdings.csv` — top holdings + sector weights for SPY, QQQ and IWM, rebuilt daily by the 17:00 archive job (`scripts/build_latest_holdings.py`, called from `scripts/build_latest_gex_chains.py`, so no cron change) and labelled "as of <date>".
+- Failed live fetches are no longer cached: `load_lookthrough` raises instead of returning an empty result, so the next visit retries live. Bond/commodity funds (BND, GLD) publish no Yahoo top-holdings and are deliberately absent from the snapshot — they stay uncovered by design, and the section states the coverage ceiling (60% for the default mix) so 60% reads as correct, not broken.
+- Verified locally with AppTest: live path and live-forced-to-fail path both render 60% coverage with BND/GLD listed as uncovered and holdings/sectors populated (from the snapshot when live fails).
+
 ## 2026-11-27 — `use_container_width` migrated to `width="stretch"` (deprecated in Streamlit 1.64)
 - All 26 `use_container_width=True` call sites in `app.py` (Plotly charts, dataframes, the preset/slot buttons, the holdings data editor) now use `width="stretch"` — the documented replacement. Behaviour is unchanged: charts, tables and the editor were already full-width, and the buttons keep stretching (buttons default to `width="content"`, so the explicit value matters there).
 - `requirements.txt` floor raised to `streamlit>=1.47`, the version that introduced the `width` parameter. Verified locally with AppTest: no exceptions, app renders.

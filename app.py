@@ -111,6 +111,8 @@ def load_chain_bundle(ticker: str):
 
 ARCHIVED_CHAIN_URL = ("https://raw.githubusercontent.com/louisctlau/"
                       "asset-mix-dashboard/main/data/latest_gex_chains.csv")
+ARCHIVED_HOLDINGS_URL = ("https://raw.githubusercontent.com/louisctlau/"
+                         "asset-mix-dashboard/main/data/latest_holdings.csv")
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
@@ -222,8 +224,69 @@ def div_yield(ticker: str) -> float:
 
 @st.cache_data(ttl=86400, show_spinner=False)
 def load_lookthrough(ticker: str) -> dict:
-    """Underlying holdings + sector weights for one ticker (24h cache)."""
-    return lt.fetch_ticker_info(ticker)
+    """Live holdings + sector weights for one ticker (24h cache).
+
+    Raises RuntimeError when Yahoo returns nothing for the ticker — a
+    failed fetch is never cached, so the next visit retries live
+    instead of serving the failure for a day. Callers fall back to the
+    daily holdings snapshot, then report the ticker uncovered.
+    """
+    info = lt.fetch_ticker_info(ticker)
+    if info.get("kind") == "unknown":
+        raise RuntimeError(f"No holdings data for {ticker}")
+    return info
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def _read_holdings_snapshot():
+    """Full holdings snapshot (DataFrame, as-of date), or (None, None).
+
+    Reads the CSV the daily archive job pushes
+    (data/latest_holdings.csv); local copy as fallback.
+    """
+    df = None
+    for src in (ARCHIVED_HOLDINGS_URL,
+                Path(__file__).resolve().parent / "data"
+                / "latest_holdings.csv"):
+        try:
+            df = pd.read_csv(src)
+            break
+        except Exception:
+            df = None
+    if df is None or df.empty or "ticker" not in df.columns:
+        return None, None
+    as_of = pd.to_datetime(df["as_of"].iloc[0]).date()
+    return df, as_of
+
+
+def load_archived_lookthrough(ticker: str):
+    """Holdings + sectors for one ticker from the daily snapshot.
+
+    Returns (info, as_of) in fetch_ticker_info's shape, or None when
+    the ticker is not in the snapshot. Bond/commodity funds (BND, GLD)
+    publish no Yahoo top-holdings, so they are deliberately absent —
+    they stay uncovered by design, not as a fetch failure.
+    """
+    df, as_of = _read_holdings_snapshot()
+    if df is None:
+        return None
+    sub = df[df["ticker"].astype(str).str.upper() == ticker.upper()]
+    if sub.empty:
+        return None
+    hold = sub[sub["row_type"] == "holding"]
+    holdings = pd.DataFrame({
+        "symbol": hold["symbol"].astype(str),
+        "name": hold["name"].astype(str),
+        "pct": pd.to_numeric(hold["pct"], errors="coerce"),
+    }).dropna(subset=["pct"]).reset_index(drop=True) \
+        if not hold.empty else None
+    sec = sub[sub["row_type"] == "sector"]
+    sectors = {str(r["name"]): float(r["pct"]) for _, r in sec.iterrows()} \
+        if not sec.empty else None
+    if (holdings is None or holdings.empty) and not sectors:
+        return None
+    return ({"kind": "fund", "holdings": holdings, "sectors": sectors,
+             "sector": None}, as_of)
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
@@ -582,17 +645,47 @@ if tool == "Asset Mix":
 
     st.subheader("Look-through exposure")
     st.caption("What the mix actually owns: each fund's disclosed top "
-               "holdings aggregated through the portfolio weights (Yahoo "
-               "Finance fund data, cached 24h). Single stocks look "
-               "through to themselves.")
+               "holdings aggregated through the portfolio weights. Live "
+               "Yahoo Finance fund data first; when that fails, the daily "
+               "archive snapshot. Single stocks look through to "
+               "themselves. Bond and commodity funds publish no Yahoo "
+               "top-holdings, so they are uncovered by design.")
     with st.spinner("Fetching fund holdings…"):
-        _infos = {t: load_lookthrough(t) for t in weights.index}
+        _infos = {}
+        _archived = []
+        _snap_date = None
+        for t in weights.index:
+            try:
+                _infos[t] = load_lookthrough(t)
+            except Exception:
+                _arch = load_archived_lookthrough(t)
+                if _arch is not None:
+                    _infos[t], _snap_date = _arch
+                    _archived.append(t)
+                else:
+                    _infos[t] = {"kind": "unknown", "holdings": None,
+                                 "sectors": None, "sector": None}
     _agg = lt.aggregate(weights, _infos)
     _cov = [f"Holdings data covers {_agg.get('coverage', 0):.0%} of "
             f"portfolio weight."]
+    if _archived:
+        _cov.append(f"{', '.join(_archived)} from the daily archive "
+                    f"snapshot (as of {_snap_date}) — live Yahoo fetch "
+                    "unavailable.")
     if _agg.get("uncovered"):
         _cov.append("No holdings data for: "
                     + ", ".join(_agg["uncovered"]) + ".")
+        _snap_df, _ = _read_holdings_snapshot()
+        _snap_ticks = (set(_snap_df["ticker"].astype(str).str.upper())
+                      if _snap_df is not None else set())
+        _ceiling = sum(
+            float(w) for t, w in weights.items()
+            if _infos.get(t, {}).get("kind") != "unknown"
+            or t in _snap_ticks)
+        if _ceiling < 1.0:
+            _cov.append(f"Bond and commodity funds publish no Yahoo "
+                        f"top-holdings, so the most this mix can cover "
+                        f"is {_ceiling:.0%}.")
     if _agg.get("unattributed", 0) > 0.005:
         _cov.append(f"A further {_agg['unattributed']:.0%} of portfolio "
                     "weight sits inside funds beyond their top-10 "

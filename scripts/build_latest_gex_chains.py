@@ -56,6 +56,17 @@ def main() -> None:
     df.to_csv(args.out, index=False)
     print(f"wrote {args.out}: {len(df)} rows, snapshot {snap}, "
           f"tickers {sorted(df['ticker'].unique())}")
+    # Holdings snapshot for the look-through fallback (added 2026-11-29).
+    # Same daily refresh, same push — the app renders holdings from
+    # data/latest_holdings.csv when the live Yahoo fetch fails. Guarded:
+    # a holdings failure (e.g. Yahoo 429, or yfinance missing in this
+    # interpreter) must never break the GEX rebuild above, and a failed
+    # build leaves yesterday's snapshot in place.
+    try:
+        import build_latest_holdings
+        build_latest_holdings.build()
+    except Exception as e:  # noqa: BLE001 - warn, don't fail the GEX job
+        print(f"WARNING: holdings snapshot NOT refreshed: {e}")
 
 
 if __name__ == "__main__":

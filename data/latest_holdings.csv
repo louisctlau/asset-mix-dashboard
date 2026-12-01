@@ -1,63 +1,63 @@
 as_of,ticker,row_type,symbol,name,pct
-2026-11-30,SPY,holding,AAPL,Apple Inc,0.0770069
-2026-11-30,SPY,holding,NVDA,NVIDIA Corp,0.0758232
-2026-11-30,SPY,holding,MSFT,Microsoft Corp,0.0593322
-2026-11-30,SPY,holding,AMZN,Amazon.com Inc,0.0361188
-2026-11-30,SPY,holding,GOOGL,Alphabet Inc Class A,0.0251408
-2026-11-30,SPY,holding,AVGO,Broadcom Inc,0.0237518
-2026-11-30,SPY,holding,META,Meta Platforms Inc Class A,0.020762898
-2026-11-30,SPY,holding,GOOG,Alphabet Inc Class C,0.020247199
-2026-11-30,SPY,holding,LLY,Eli Lilly and Co,0.0173671
-2026-11-30,SPY,holding,TSLA,Tesla Inc,0.017252099
-2026-11-30,SPY,sector,,Real Estate,0.018
-2026-11-30,SPY,sector,,Consumer Cyclical,0.0919
-2026-11-30,SPY,sector,,Basic Materials,0.015800001
-2026-11-30,SPY,sector,,Consumer Defensive,0.048800003
-2026-11-30,SPY,sector,,Technology,0.3823
-2026-11-30,SPY,sector,,Communication Services,0.0842
-2026-11-30,SPY,sector,,Financial Services,0.120299995
-2026-11-30,SPY,sector,,Utilities,0.0209
-2026-11-30,SPY,sector,,Industrials,0.0761
-2026-11-30,SPY,sector,,Energy,0.039100002
-2026-11-30,SPY,sector,,Healthcare,0.1025
-2026-11-30,QQQ,holding,AAPL,Apple Inc,0.0815917
-2026-11-30,QQQ,holding,NVDA,NVIDIA Corp,0.080005705
-2026-11-30,QQQ,holding,MSFT,Microsoft Corp,0.062867396
-2026-11-30,QQQ,holding,MU,Micron Technology Inc,0.0447466
-2026-11-30,QQQ,holding,AMZN,Amazon.com Inc,0.0420532
-2026-11-30,QQQ,holding,AMD,Advanced Micro Devices Inc,0.0369033
-2026-11-30,QQQ,holding,TSLA,Tesla Inc,0.0340695
-2026-11-30,QQQ,holding,META,Meta Platforms Inc Class A,0.029663898
-2026-11-30,QQQ,holding,WMT,Walmart Inc,0.026898898
-2026-11-30,QQQ,holding,GOOGL,Alphabet Inc Class A,0.026636802
-2026-11-30,QQQ,sector,,Consumer Cyclical,0.1104
-2026-11-30,QQQ,sector,,Basic Materials,0.0107
-2026-11-30,QQQ,sector,,Consumer Defensive,0.0679
-2026-11-30,QQQ,sector,,Technology,0.5801
-2026-11-30,QQQ,sector,,Communication Services,0.1109
-2026-11-30,QQQ,sector,,Financial Services,0.0022
-2026-11-30,QQQ,sector,,Utilities,0.0117999995
-2026-11-30,QQQ,sector,,Industrials,0.052600004
-2026-11-30,QQQ,sector,,Energy,0.0050999997
-2026-11-30,QQQ,sector,,Healthcare,0.0482
-2026-11-30,IWM,holding,GKOS,Glaukos Corp,0.0046017
-2026-11-30,IWM,holding,BTSG,BrightSpring Health Services Inc,0.0037843
-2026-11-30,IWM,holding,FROG,JFrog Ltd Ordinary Shares,0.0034616
-2026-11-30,IWM,holding,TWST,Twist Bioscience Corp,0.0033997
-2026-11-30,IWM,holding,MOG-A,Moog Inc Class A,0.003375
-2026-11-30,IWM,holding,UMBF,UMB Financial Corp,0.0033387
-2026-11-30,IWM,holding,VSAT,Viasat Inc,0.0033331001
-2026-11-30,IWM,holding,SM,SM Energy Co,0.0033111
-2026-11-30,IWM,holding,EAT,Brinker International Inc,0.0030979
-2026-11-30,IWM,holding,RHP,Ryman Hospitality Properties Inc,0.0030308
-2026-11-30,IWM,sector,,Real Estate,0.065
-2026-11-30,IWM,sector,,Consumer Cyclical,0.0908
-2026-11-30,IWM,sector,,Basic Materials,0.041100003
-2026-11-30,IWM,sector,,Consumer Defensive,0.025999999
-2026-11-30,IWM,sector,,Technology,0.1402
-2026-11-30,IWM,sector,,Communication Services,0.0223
-2026-11-30,IWM,sector,,Financial Services,0.18190001
-2026-11-30,IWM,sector,,Utilities,0.028499998
-2026-11-30,IWM,sector,,Industrials,0.1265
-2026-11-30,IWM,sector,,Energy,0.067600004
-2026-11-30,IWM,sector,,Healthcare,0.21030001
+2026-12-01,SPY,holding,AAPL,Apple Inc,0.0770069
+2026-12-01,SPY,holding,NVDA,NVIDIA Corp,0.0758232
+2026-12-01,SPY,holding,MSFT,Microsoft Corp,0.0593322
+2026-12-01,SPY,holding,AMZN,Amazon.com Inc,0.0361188
+2026-12-01,SPY,holding,GOOGL,Alphabet Inc Class A,0.0251408
+2026-12-01,SPY,holding,AVGO,Broadcom Inc,0.0237518
+2026-12-01,SPY,holding,META,Meta Platforms Inc Class A,0.020762898
+2026-12-01,SPY,holding,GOOG,Alphabet Inc Class C,0.020247199
+2026-12-01,SPY,holding,LLY,Eli Lilly and Co,0.0173671
+2026-12-01,SPY,holding,TSLA,Tesla Inc,0.017252099
+2026-12-01,SPY,sector,,Real Estate,0.018
+2026-12-01,SPY,sector,,Consumer Cyclical,0.0919
+2026-12-01,SPY,sector,,Basic Materials,0.015800001
+2026-12-01,SPY,sector,,Consumer Defensive,0.048800003
+2026-12-01,SPY,sector,,Technology,0.3823
+2026-12-01,SPY,sector,,Communication Services,0.0842
+2026-12-01,SPY,sector,,Financial Services,0.120299995
+2026-12-01,SPY,sector,,Utilities,0.0209
+2026-12-01,SPY,sector,,Industrials,0.0761
+2026-12-01,SPY,sector,,Energy,0.039100002
+2026-12-01,SPY,sector,,Healthcare,0.1025
+2026-12-01,QQQ,holding,AAPL,Apple Inc,0.0815917
+2026-12-01,QQQ,holding,NVDA,NVIDIA Corp,0.080005705
+2026-12-01,QQQ,holding,MSFT,Microsoft Corp,0.062867396
+2026-12-01,QQQ,holding,MU,Micron Technology Inc,0.0447466
+2026-12-01,QQQ,holding,AMZN,Amazon.com Inc,0.0420532
+2026-12-01,QQQ,holding,AMD,Advanced Micro Devices Inc,0.0369033
+2026-12-01,QQQ,holding,TSLA,Tesla Inc,0.0340695
+2026-12-01,QQQ,holding,META,Meta Platforms Inc Class A,0.029663898
+2026-12-01,QQQ,holding,WMT,Walmart Inc,0.026898898
+2026-12-01,QQQ,holding,GOOGL,Alphabet Inc Class A,0.026636802
+2026-12-01,QQQ,sector,,Consumer Cyclical,0.1104
+2026-12-01,QQQ,sector,,Basic Materials,0.0107
+2026-12-01,QQQ,sector,,Consumer Defensive,0.0679
+2026-12-01,QQQ,sector,,Technology,0.5801
+2026-12-01,QQQ,sector,,Communication Services,0.1109
+2026-12-01,QQQ,sector,,Financial Services,0.0022
+2026-12-01,QQQ,sector,,Utilities,0.0117999995
+2026-12-01,QQQ,sector,,Industrials,0.052600004
+2026-12-01,QQQ,sector,,Energy,0.0050999997
+2026-12-01,QQQ,sector,,Healthcare,0.0482
+2026-12-01,IWM,holding,GKOS,Glaukos Corp,0.0046017
+2026-12-01,IWM,holding,BTSG,BrightSpring Health Services Inc,0.0037843
+2026-12-01,IWM,holding,FROG,JFrog Ltd Ordinary Shares,0.0034616
+2026-12-01,IWM,holding,TWST,Twist Bioscience Corp,0.0033997
+2026-12-01,IWM,holding,MOG-A,Moog Inc Class A,0.003375
+2026-12-01,IWM,holding,UMBF,UMB Financial Corp,0.0033387
+2026-12-01,IWM,holding,VSAT,Viasat Inc,0.0033331001
+2026-12-01,IWM,holding,SM,SM Energy Co,0.0033111
+2026-12-01,IWM,holding,EAT,Brinker International Inc,0.0030979
+2026-12-01,IWM,holding,RHP,Ryman Hospitality Properties Inc,0.0030308
+2026-12-01,IWM,sector,,Real Estate,0.065
+2026-12-01,IWM,sector,,Consumer Cyclical,0.0908
+2026-12-01,IWM,sector,,Basic Materials,0.041100003
+2026-12-01,IWM,sector,,Consumer Defensive,0.025999999
+2026-12-01,IWM,sector,,Technology,0.1402
+2026-12-01,IWM,sector,,Communication Services,0.0223
+2026-12-01,IWM,sector,,Financial Services,0.18190001
+2026-12-01,IWM,sector,,Utilities,0.028499998
+2026-12-01,IWM,sector,,Industrials,0.1265
+2026-12-01,IWM,sector,,Energy,0.067600004
+2026-12-01,IWM,sector,,Healthcare,0.21030001

@@ -669,7 +669,7 @@ if tool == "Asset Mix":
     _cov = [f"Holdings data covers {_agg.get('coverage', 0):.0%} of "
             f"portfolio weight."]
     if _archived:
-        _cov.append(f"{', '.join(_archived)} from the daily archive "
+        _cov.append(f"{', '.join(_archived)} from the archive "
                     f"snapshot (as of {_snap_date}) — live Yahoo fetch "
                     "unavailable.")
     if _agg.get("uncovered"):
@@ -1187,10 +1187,10 @@ elif tool == "Options Analytics":
                 st.stop()
             chain, spot, snap = arch
             fetched_at = datetime.now(timezone.utc)
-            src_note = (f"daily archive, {snap} close — live chain "
+            src_note = (f"archive, {snap} — live chain "
                         "unavailable")
             st.info(f"Live chain unavailable — showing the latest archived "
-                    f"chain (as of {snap} close).")
+                    f"chain (as of {snap}).")
         q = div_yield(oa_ticker)
         rf = risk_free_rate()
 
@@ -1417,9 +1417,9 @@ elif tool == "Options Analytics":
 
 # ============================== CHANGELOG ==============================
 st.sidebar.divider()
-# Data as-of stamp: latest date in the bundled daily options archive
+# Data as-of stamp: latest date in the bundled options archive
 # (data/options_history.csv, via the already-cached ivh loader) — derived
-# at runtime, never hardcoded, so it moves forward with each daily archive
+# at runtime, never hardcoded, so it moves forward with each archive
 # rebuild. The archive date is the honest single "data through" date the
 # app itself holds: Yahoo prices are fetched live per tool, so the stamp
 # names the archive explicitly rather than claiming a price date it did
@@ -1428,7 +1428,7 @@ _archive = ivh.load_history()
 if _archive is not None and not _archive.empty:
     _asof = pd.to_datetime(_archive["date"]).max().date()
     st.sidebar.caption(
-        f"Data as of {_asof:%b %d, %Y} · options archive (daily); "
+        f"Data as of {_asof:%b %d, %Y} · options archive (hourly); "
         "prices live via Yahoo Finance"
     )
 st.sidebar.page_link("pages/changelog.py", label="Changelog")

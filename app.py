@@ -115,16 +115,16 @@ ARCHIVED_HOLDINGS_URL = ("https://raw.githubusercontent.com/louisctlau/"
                          "asset-mix-dashboard/main/data/latest_holdings.csv")
 
 
-@st.cache_data(ttl=86400, show_spinner=False)
+@st.cache_data(ttl=900, show_spinner=False)
 def load_archived_chain(ticker: str):
     """Latest archived chain for one ticker (fallback when the live
     Yahoo/CBOE fetch fails — Yahoo 429s Streamlit Cloud's shared IPs
     most days now, and CBOE is Cloudflare-blocked).
 
     Returns (chain, spot, snapshot_date) in the app's chain schema, or
-    None when the ticker is not in the archive. Reads the CSV the daily
-    archive job pushes (data/latest_gex_chains.csv); local copy as
-    fallback. The archive's greek columns map onto the app's cboe_*
+    None when the ticker is not in the archive. Reads the CSV the
+    hourly archive job pushes (data/latest_gex_chains.csv); local copy
+    as fallback. The archive's greek columns map onto the app's cboe_*
     names — same shape as the Yahoo path, so vol surface, greeks and
     GEX all render unchanged, just as of the snapshot close.
     """

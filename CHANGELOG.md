@@ -1,5 +1,10 @@
 # Changelog — Portfolio Lab
 
+## 2026-12-03 — Archive refreshes hourly during market hours instead of once at 17:00
+- Tradier is out as a live GEX source: its free sandbox carries no greeks and no index data, and a production account needs US residency, which Louis does not hold. The fresher archive is the route instead.
+- The archive job now runs hourly on weekdays 10:00–17:00 ET (the 17:00 run is still the daily close snapshot; the 10:00–16:00 runs are intraday refreshes), so both apps' GEX reads at most about an hour stale instead of a day. Outside those hours the run exits immediately with no fetch and no push.
+- `load_archived_chain` in `app.py` had a 24h cache, which would have pinned each snapshot for a day even as the file refreshed hourly — its TTL is now 900s. USMS needed no change: its archive loader is not result-cached and re-fetches every 5 minutes.
+
 ## 2026-11-29 — Look-through renders from a daily holdings snapshot when live Yahoo fails
 - The look-through section showed 0% holdings coverage whenever Yahoo rate-limited Streamlit Cloud's IPs (HTTP 429): SPY/QQQ came back empty even though they publish holdings, and the 24h cache then pinned the failure for a day. It now falls back to `data/latest_holdings.csv` — top holdings + sector weights for SPY, QQQ and IWM, rebuilt daily by the 17:00 archive job (`scripts/build_latest_holdings.py`, called from `scripts/build_latest_gex_chains.py`, so no cron change) and labelled "as of <date>".
 - Failed live fetches are no longer cached: `load_lookthrough` raises instead of returning an empty result, so the next visit retries live. Bond/commodity funds (BND, GLD) publish no Yahoo top-holdings and are deliberately absent from the snapshot — they stay uncovered by design, and the section states the coverage ceiling (60% for the default mix) so 60% reads as correct, not broken.

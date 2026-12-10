@@ -1424,11 +1424,13 @@ st.sidebar.divider()
 # app itself holds: Yahoo prices are fetched live per tool, so the stamp
 # names the archive explicitly rather than claiming a price date it did
 # not measure. Hidden silently if the archive is missing/unreadable.
+# The delay is stated too (Dec 10, 2026): Yahoo's free quotes are
+# ~15 minutes delayed, so "live" would overstate them.
 _archive = ivh.load_history()
 if _archive is not None and not _archive.empty:
     _asof = pd.to_datetime(_archive["date"]).max().date()
     st.sidebar.caption(
         f"Data as of {_asof:%b %d, %Y} · options archive (hourly); "
-        "prices live via Yahoo Finance"
+        "prices via Yahoo Finance, ~15 min delayed"
     )
 st.sidebar.page_link("pages/changelog.py", label="Changelog")

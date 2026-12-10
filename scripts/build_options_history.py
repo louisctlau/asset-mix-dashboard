@@ -3,10 +3,10 @@
 
 For each (snapshot_date, ticker) in the archive parquet files, computes:
   - net_gex_m : net dealer gamma exposure in $M per 1-pt move, over the
-      nearest 3 expiries. Convention (same as gex.py [gex-v5]):
+      nearest 3 expiries. Convention (same as gex_v2.py [gex-v5]):
       GEX = (call_OI * call_gamma - put_OI * put_gamma) * 100 * spot / 1e6
   - gamma_flip : zero-gamma (gamma flip) strike via cumulative-net-GEX
-      sign change, same method as gex.gex_by_strike
+      sign change, same method as gex_v2.gex_by_strike
   - call_wall / put_wall : strikes with max call GEX (>= spot) / min put
       GEX (<= spot)
   - atm_iv : average of call/put CBOE IV at the strike nearest spot, on the
@@ -98,11 +98,21 @@ def per_ticker_day(g: pd.DataFrame) -> dict | None:
     put_wall = (float(below["put"].idxmin())
                 if not below.empty and (below["put"] < 0).any() else np.nan)
 
+    # Zero-gamma: the level above which the running total stays
+    # positive — the last strike where it is still negative. A
+    # negative→positive crossing that flips straight back is tail
+    # noise, not a regime change, and a running total that ends
+    # negative has no flip at all (dealers short gamma at every
+    # strike). Same rule as the live tab's gex_by_strike (Dec 10,
+    # 2026: the old nearest-crossing-in-window rule could still pick
+    # a noise crossing, e.g. NVDA's $80 flip on a $0.007M wobble
+    # against a -$52M total).
     cumsum = piv["net_gex"].cumsum()
     neg = cumsum < 0
-    flip = neg & (~neg.shift(-1, fill_value=True))
-    hits = flip[flip].index
-    gamma_flip = float(hits[0]) if len(hits) else np.nan
+    if bool(neg.iloc[-1]) or not bool(neg.any()):
+        gamma_flip = np.nan
+    else:
+        gamma_flip = float(neg[neg].index.max())
 
     # ATM IV: nearest expiry with >= 7 days to expiry (use the FULL chain,
     # not the 3-expiry GEX subset — short-dated weeklies would miss it)

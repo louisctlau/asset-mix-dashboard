@@ -21,7 +21,7 @@ import streamlit as st
 import yfinance as yf
 
 import option_chains as chains
-import gex
+import gex_v2 as gex
 import strategy_v3 as stg
 import volsurface as vol
 import glossary as gl

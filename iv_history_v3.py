@@ -3,20 +3,30 @@
 Reads data/options_history.csv (built by scripts/build_options_history.py).
 Everything degrades gracefully: missing file or too few points -> None, and
 the app hides the panel silently.
+
+2026-12-10: load_history() used @lru_cache with no TTL — a process-level
+cache that never re-reads the file. Streamlit Cloud keeps the app process
+alive across pushes, so after the Dec 3 hourly-archive change the sidebar
+"Data as of" stamp and both history panels froze at the Dec 8 snapshot
+even as the archive job pushed fresh CSVs every hour. The cache is now
+@st.cache_data(ttl=900), the same 15-minute TTL the live chain and the
+archived chain use, so the history re-reads within 15 minutes of each
+archive push. (Same bug class as load_archived_chain's 24h cache and
+USMS load_gex_archive's 1h cache, both fixed Dec 3.)
 """
 from __future__ import annotations
 
-from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import streamlit as st
 
 HIST_CSV = Path(__file__).resolve().parent / "data" / "options_history.csv"
 MIN_POINTS = 5
 
 
-@lru_cache(maxsize=1)
+@st.cache_data(ttl=900, show_spinner=False)
 def load_history() -> pd.DataFrame | None:
     """Full options history, or None if the CSV is absent/unreadable."""
     try:

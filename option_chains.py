@@ -10,6 +10,18 @@ Black-Scholes greeks from IV anyway, so the Yahoo path fills the
 cboe_delta / cboe_gamma columns with model values (r = 5%, q = 0) and
 downstream code (volsurface skew, GEX) is untouched. CBOE stays as a
 one-shot fallback in case it unblocks later.
+
+2026-12-10: Yahoo rate-limits Streamlit Cloud's shared IPs (HTTP 429)
+most days, so the live fetch fell through to the archive snapshot and
+the tab showed yesterday's data. The Yahoo attempt now runs twice on
+two transports — plain yfinance first, then yfinance through a
+Chrome-impersonating curl_cffi session (the same two-transport pattern
+USMS uses for its ZQ history) — before CBOE/archive. The raw Yahoo
+options endpoint 401s without a crumb, so the second transport reuses
+yfinance itself with the impersonated session rather than hitting the
+endpoint directly. Live chains stay cached 15 min in the app
+(load_chain_bundle ttl=900), so a good fetch serves the window and the
+data is at most 15 minutes delayed.
 """
 from __future__ import annotations
 
@@ -104,6 +116,26 @@ class _TimeoutSession(requests.Session):
         return super().request(*args, **kwargs)
 
 
+def _curl_session():
+    """Chrome-impersonating session for the second Yahoo transport.
+
+    Returns None when curl_cffi is unavailable — the caller then runs
+    the yfinance-only path. Verified 2026-12-10: yfinance through this
+    session returns expiries, chains and spot normally.
+    """
+    try:
+        from curl_cffi.requests import Session as _CurlSession
+
+        class _CurlTimeoutSession(_CurlSession):
+            def request(self, *args, **kwargs):
+                kwargs.setdefault("timeout", 15)
+                return super().request(*args, **kwargs)
+
+        return _CurlTimeoutSession(impersonate="chrome")
+    except Exception:  # noqa: BLE001 - curl_cffi missing; degrade gracefully
+        return None
+
+
 def _fetch_yahoo(yahoo_sym: str,
                  max_expiries: int = _MAX_EXPIRIES) -> tuple[pd.DataFrame, float]:
     """Full chain from Yahoo Finance option chains (one request/expiry).
@@ -114,13 +146,22 @@ def _fetch_yahoo(yahoo_sym: str,
     for 6+ minutes. Each attempt now has a 60s deadline and every
     request a 15s timeout, and the second attempt runs only when the
     first failed fast. A slow failure is never retried.
+
+    Two transports (2026-12-10): the first attempt uses yfinance's
+    default session; the second runs yfinance through a
+    Chrome-impersonating curl_cffi session, which gets past Yahoo's
+    rate-limit on the shared Cloud IPs when the plain session 429s.
     """
+    sessions = [_TimeoutSession()]
+    curl = _curl_session()
+    if curl is not None:
+        sessions.append(curl)
     last = None
-    for attempt in range(2):
+    for attempt, sess in enumerate(sessions):
         t0 = time.monotonic()
         try:
             return _fetch_yahoo_once(yahoo_sym, max_expiries,
-                                     time.monotonic() + 60)
+                                     time.monotonic() + 60, session=sess)
         except Exception as e:  # noqa: BLE001 - retry once if fast, else report
             last = e
             if attempt == 0 and time.monotonic() - t0 < 10:
@@ -132,8 +173,9 @@ def _fetch_yahoo(yahoo_sym: str,
 
 def _fetch_yahoo_once(yahoo_sym: str,
                       max_expiries: int = _MAX_EXPIRIES,
-                      deadline: float = None) -> tuple[pd.DataFrame, float]:
-    t = yf.Ticker(yahoo_sym, session=_TimeoutSession())
+                      deadline: float = None,
+                      session=None) -> tuple[pd.DataFrame, float]:
+    t = yf.Ticker(yahoo_sym, session=session or _TimeoutSession())
     expiries = list(t.options or [])
     if not expiries:
         raise RuntimeError(f"Yahoo returned no expiries for {yahoo_sym}")
@@ -224,6 +266,8 @@ def _fetch_cboe(cboe_sym: str) -> tuple[pd.DataFrame, float | None]:
 def fetch_chain(ticker: str) -> tuple[pd.DataFrame, float | None, str]:
     """Fetch the full chain for one ticker, Yahoo first, CBOE fallback.
 
+    Yahoo runs on two transports (plain yfinance, then yfinance through
+    a Chrome-impersonating curl_cffi session) before CBOE is tried.
     Returns (chain DataFrame, underlying price or None, source name).
     Raises RuntimeError if both sources fail.
     """

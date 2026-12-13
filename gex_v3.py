@@ -8,7 +8,8 @@ calls / short puts, so calls add positive exposure and puts negative.
 Positive net GEX = dealers long gamma (dampens moves, pinning);
 negative = dealers short gamma (amplifies moves). [gex-v5]
 
-Gamma input is CBOE's listed per-contract gamma (same source as USMS);
+Gamma input is the chain's per-contract gamma (model gamma computed
+from listed IV on the Yahoo/archive paths, same convention as USMS);
 open interest is prior-day. The chart bins net GEX into strike
 buckets ($5 for spot >= 400, $2 for 150-400, $1 below) — $1 strikes
 across ±8% make ~120 hairline bars; bucketing keeps the shape while
@@ -58,9 +59,6 @@ def gex_by_strike(chain: pd.DataFrame, spot: float,
     piv["net_gex"] = piv["calls"] + piv["puts"]  # puts already negative
     piv = piv.sort_index()
 
-    exp_piv = df.pivot_table(index="strike", columns="expiry", values="gex_m",
-                             aggfunc="sum").fillna(0.0).sort_index()
-
     total_net = float(piv["net_gex"].sum())
     above = piv[piv.index >= spot]
     below = piv[piv.index <= spot]
@@ -88,7 +86,6 @@ def gex_by_strike(chain: pd.DataFrame, spot: float,
 
     return {"spot": spot, "expiries": expiries,
             "strikes": piv.reset_index(),
-            "by_expiry": exp_piv,  # strike-indexed, one column per expiry
             "total_net": total_net,
             "call_wall": call_wall, "put_wall": put_wall,
             "zero_gamma": zero_gamma}

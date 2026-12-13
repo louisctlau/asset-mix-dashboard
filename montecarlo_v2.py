@@ -1,9 +1,10 @@
 """Monte Carlo forward simulation for a hypothetical portfolio.
 
 Resamples the portfolio's own historical monthly returns with replacement
-(bootstrapped monthly steps, 12 months, 2000 paths). Buy-and-hold is assumed
-within each path — the selected rebalance rule is NOT modeled; the chart
-labels this assumption. No fees, taxes, or contributions.
+(bootstrapped monthly steps, 12 months, 2000 paths). The resampled monthly
+returns already embed the selected rebalance rule (they come from the
+backtested portfolio series); no further rebalancing is modeled inside a
+simulated month. No fees, taxes, or contributions.
 """
 from __future__ import annotations
 

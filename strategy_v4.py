@@ -183,7 +183,10 @@ def trade_stats(trades: pd.DataFrame) -> dict:
     equity = c0 + pnl.cumsum()
     wins = pnl[pnl > 0]
     losses = pnl[pnl <= 0]
-    dd = equity / equity.cummax() - 1
+    # Cap at -100%: once cumulative losses exceed first-trade capital
+    # the equity curve crosses zero and the raw ratio reads below
+    # -100%, which is not a drawdown anyone can actually take.
+    dd = (equity / equity.cummax() - 1).clip(lower=-1.0)
     return {
         "Trades": len(trades),
         "Win rate": len(wins) / len(trades),
@@ -192,12 +195,8 @@ def trade_stats(trades: pd.DataFrame) -> dict:
         "Return on capital": pnl.sum() / c0 if c0 else float("nan"),
         "Return on capital (net)": pnl_net.sum() / c0 if c0 else float("nan"),
         "Avg P&L / trade": pnl.mean(),
-        "Avg win": wins.mean() if len(wins) else 0.0,
-        "Avg loss": losses.mean() if len(losses) else 0.0,
         "Profit factor": (-wins.sum() / losses.sum()
                           if losses.sum() < 0 else float("inf")),
         "Max drawdown": dd.min(),
-        "Best trade": pnl.max(),
-        "Worst trade": pnl.min(),
         "Capital (first trade)": c0,
     }

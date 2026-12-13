@@ -1,13 +1,14 @@
-"""Volatility surface analytics from a CBOE chain DataFrame.
+"""Volatility surface analytics from an option-chain DataFrame.
 
 - smile: listed IV vs strike per expiry (calls and puts separately)
 - skew: 25-delta risk reversal and butterfly per expiry
 - term structure: ATM IV across expiries
 - chain_greeks: model greeks (greeks.py) for every quoted contract
 
-IVs are CBOE's listed values; greeks are recomputed with the
-Black-Scholes engine so vanna/charm (not published by CBOE) sit
-alongside delta/gamma/theta on one consistent model.
+IVs are the chain source's listed values (Yahoo Finance live,
+hourly archive snapshot as fallback — CBOE is Cloudflare-blocked);
+greeks are recomputed with the Black-Scholes engine so vanna/charm
+sit alongside delta/gamma/theta on one consistent model.
 """
 from __future__ import annotations
 
@@ -16,7 +17,7 @@ from datetime import date
 import numpy as np
 import pandas as pd
 
-import greeks as gk
+import greeks_v2 as gk
 
 _IV_CAP = 5.0  # ignore listed IV prints above 500%
 

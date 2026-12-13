@@ -1,6 +1,7 @@
-streamlit>=1.47
-yfinance>=0.2.40
-curl-cffi>=0.7
-pandas>=2.0
-numpy>=1.24
-plotly>=5.18
+streamlit>=1.47,<2
+yfinance>=0.2.40,<2
+curl-cffi>=0.7,<1
+pandas>=2.2,<4
+numpy>=1.24,<3
+plotly>=5.18,<8
+requests>=2.31,<3

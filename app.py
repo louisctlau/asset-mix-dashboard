@@ -7,11 +7,14 @@ Strategy Tester: backtest stock/option strategies on historical prices with
 options priced by Black-Scholes (European, no early exercise, no bid/ask).
 
 Options Analytics: greeks (delta, gamma, theta, vanna, charm) and the
-volatility surface (smile, skew, term structure) on the live CBOE delayed
-option chain.
+volatility surface (smile, skew, term structure) on the live Yahoo
+Finance option chain (~15 min delayed quotes; hourly archive snapshot
+as fallback — CBOE is Cloudflare-blocked).
 """
+import re
 import time
 from datetime import date, datetime, timezone
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 from pathlib import Path
 
@@ -22,15 +25,15 @@ import plotly.graph_objects as go
 import streamlit as st
 import yfinance as yf
 
-import option_chains_v2 as chains
-import gex_v2 as gex
-import strategy_v3 as stg
-import volsurface as vol
+import option_chains_v3 as chains
+import gex_v3 as gex
+import strategy_v4 as stg
+import volsurface_v2 as vol
 import glossary as gl
 import iv_history_v3 as ivh
-import montecarlo as mc
+import montecarlo_v2 as mc
 import presets
-import strategy_compare as scmp
+import strategy_compare_v2 as scmp
 import lookthrough_v2 as lt
 from yahoo_session import TimeoutSession
 import stress
@@ -59,6 +62,21 @@ def show_disclaimer():
 DEFAULT_HOLDINGS = pd.DataFrame(
     {"Ticker": ["SPY", "QQQ", "BND", "GLD"], "Weight %": [50.0, 10.0, 30.0, 10.0]}
 )
+
+_CLASS_SHARE = re.compile(r"^([A-Z]+)\.([A-Z])$")
+
+
+def _norm_ticker(t) -> str:
+    """Normalise a user-entered ticker for Yahoo Finance.
+
+    Class shares use a dash on Yahoo (BRK.B -> BRK-B, BF.A -> BF-A);
+    only a single-letter suffix is converted, so exchange suffixes
+    where the dot is correct (RY.TO, etc.) pass through untouched.
+    """
+    t = str(t).strip().upper()
+    m = _CLASS_SHARE.match(t)
+    return f"{m.group(1)}-{m.group(2)}" if m else t
+
 
 def _toronto_today() -> date:
     return datetime.now(ZoneInfo("America/Toronto")).date()
@@ -199,6 +217,23 @@ ARCHIVED_HOLDINGS_URL = ("https://raw.githubusercontent.com/louisctlau/"
 
 
 @st.cache_data(ttl=900, show_spinner=False)
+def _read_archived_chain_frame():
+    """Full archived-chain frame (~14 MB), downloaded/parsed once per
+    15-min window and sliced per ticker by load_archived_chain —
+    previously every ticker re-downloaded and re-parsed the whole CSV.
+    Returns None when neither source reads."""
+    for src in (ARCHIVED_CHAIN_URL,
+                Path(__file__).resolve().parent / "data"
+                / "latest_gex_chains.csv"):
+        try:
+            df = pd.read_csv(src, parse_dates=["snapshot_date", "expiry"])
+            if not df.empty:
+                return df
+        except Exception:
+            continue
+    return None
+
+
 def load_archived_chain(ticker: str):
     """Latest archived chain for one ticker (fallback when the live
     Yahoo/CBOE fetch fails — Yahoo 429s Streamlit Cloud's shared IPs
@@ -211,15 +246,7 @@ def load_archived_chain(ticker: str):
     names — same shape as the Yahoo path, so vol surface, greeks and
     GEX all render unchanged, just as of the snapshot close.
     """
-    df = None
-    for src in (ARCHIVED_CHAIN_URL,
-                Path(__file__).resolve().parent / "data"
-                / "latest_gex_chains.csv"):
-        try:
-            df = pd.read_csv(src, parse_dates=["snapshot_date", "expiry"])
-            break
-        except Exception:
-            df = None
+    df = _read_archived_chain_frame()
     if df is None or df.empty:
         return None
     sub = df[df["ticker"].astype(str).str.upper()
@@ -249,35 +276,42 @@ def load_archived_chain(ticker: str):
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
-def risk_free_rate() -> float:
-    """3M T-bill yield (^IRX) as a fraction; 4% on any failure."""
+def risk_free_rate() -> tuple[float, bool]:
+    """(3M T-bill yield as a fraction, is_fallback).
+
+    4% on any failure, flagged so the UI can label it as a fallback
+    instead of printing it as a measured T-bill yield.
+    """
     try:
         hist = yf.Ticker("^IRX", session=TimeoutSession(15)).history(period="5d")
         if not hist.empty:
             y = float(hist["Close"].iloc[-1]) / 100.0
             if 0.0 < y < 0.25:
-                return y
+                return y, False
     except Exception:
         pass
-    return 0.04
+    return 0.04, True
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
-def div_yield(ticker: str) -> float:
-    """Trailing dividend yield as a fraction; 0 on any failure.
+def div_yield(ticker: str) -> tuple[float, bool]:
+    """(trailing dividend yield as a fraction, is_fallback).
 
     Uses trailingAnnualDividendYield (a true ratio). Note: Yahoo's
     `dividendYield` field is in percent units (e.g. 0.43 for NVDA) and
     must NOT be used directly. Cash indices (^SPX etc.) publish no yield
-    field, so q=0 for them (negligible except on long-dated delta).
+    field, so q=0 for them (negligible except on long-dated delta) —
+    that is a measured zero, not a fallback. Only a failed fetch is
+    flagged: q=0 silently moves greeks on dividend payers, so the UI
+    labels it.
     """
     try:
         _, yahoo_sym = chains.resolve_ticker(ticker)
         y = (yf.Ticker(yahoo_sym, session=TimeoutSession(15))
              .info.get("trailingAnnualDividendYield") or 0.0)
-        return min(max(float(y), 0.0), 0.25)
+        return min(max(float(y), 0.0), 0.25), False
     except Exception:
-        return 0.0
+        return 0.0, True
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
@@ -374,6 +408,7 @@ def next_earnings(ticker: str):
     return None
 
 
+@st.cache_data(show_spinner=False)
 def simulate(prices: pd.DataFrame, target_w: pd.Series,
              rebalance: str) -> tuple[pd.Series, pd.DataFrame]:
     """Backtest a target-weight portfolio.
@@ -407,11 +442,79 @@ def simulate(prices: pd.DataFrame, target_w: pd.Series,
     return port, whist
 
 
+@st.cache_data(show_spinner=False)
+def _stress_results(prices: pd.DataFrame, weights: pd.Series,
+                    rebalance: str) -> list:
+    """Stress episodes, cached on inputs (simulate is cached too)."""
+    return stress.episode_results(prices, weights, rebalance, simulate)
+
+
+@st.cache_data(show_spinner=False)
+def _mc_paths(monthly: pd.Series) -> pd.DataFrame:
+    return mc.simulate(monthly)
+
+
+@st.cache_data(show_spinner=False)
+def _backtest_cached(prices: pd.Series, strat_name: str, dte: int,
+                     rf: float, mode: str, eff_iv: float,
+                     commission: float, slippage: float) -> pd.DataFrame:
+    return stg.backtest(prices, strat_name, dte, rf, mode, eff_iv,
+                        commission, slippage)
+
+
+@st.cache_data(show_spinner=False)
+def _compare_cached(prices: pd.Series, dte: int, rf: float, mode: str,
+                    eff_iv: float) -> pd.DataFrame:
+    return scmp.compare_all(prices, dte, rf, mode, eff_iv)
+
+
+def _rolling_max_dd(growth: pd.Series) -> pd.Series:
+    """Trailing-252d max drawdown, vectorised per window with numpy
+    (the old raw=False apply was O(n*252) of Python-level work).
+    Identical values: min of w / running-max(w) - 1 inside each
+    trailing window."""
+    return growth.rolling(TRADING_DAYS).apply(
+        lambda w: float(np.min(w / np.maximum.accumulate(w) - 1.0)),
+        raw=True)
+
+
+def _pct(v) -> str:
+    return f"{v:.1%}" if v is not None and pd.notna(v) else "—"
+
+
+def _window_note(raw: pd.DataFrame, used: pd.DataFrame) -> str | None:
+    """Name the ticker that truncates the backtest window, if any.
+
+    dropna() inner-joins tickers, so the youngest holding silently
+    sets the start date for the whole mix. Returns a caption naming
+    the limiting ticker(s) when one history starts later than the
+    rest; None when every history covers the window start.
+    """
+    if raw.empty or used.empty:
+        return None
+    firsts = {t: raw[t].first_valid_index() for t in raw.columns}
+    firsts = {t: d for t, d in firsts.items() if d is not None}
+    if len(firsts) < 2:
+        return None
+    latest = max(firsts.values())
+    if latest <= min(firsts.values()):
+        return None
+    limiting = sorted(t for t, d in firsts.items() if d == latest)
+    return (f"Backtest window {used.index[0].date()} → "
+            f"{used.index[-1].date()} — limited by "
+            f"{', '.join(limiting)}, whose price history starts "
+            f"{latest.date()}; earlier data for the other holdings "
+            f"is excluded.")
+
+
 def mix_stats(growth: pd.Series, port_rets: pd.Series) -> dict:
     n = len(port_rets)
     yrs = n / TRADING_DAYS if n else np.nan
     total = growth.iloc[-1] / growth.iloc[0] - 1
-    cagr = (growth.iloc[-1] / growth.iloc[0]) ** (1 / yrs) - 1 if yrs else np.nan
+    # Annualising a sub-quarter window produces fantasy CAGRs; below
+    # ~63 trading days report CAGR as undefined (displayed "—").
+    cagr = ((growth.iloc[-1] / growth.iloc[0]) ** (1 / yrs) - 1
+            if yrs and n >= 63 else np.nan)
     vol = port_rets.std() * np.sqrt(TRADING_DAYS)
     sharpe = (port_rets.mean() / port_rets.std() * np.sqrt(TRADING_DAYS)
               if port_rets.std() else np.nan)
@@ -445,7 +548,7 @@ if tool == "Asset Mix":
                 pairs = [p.split(":") for p in qp["tickers"].split(",")
                          if ":" in p]
                 frame = pd.DataFrame(
-                    {"Ticker": [a.strip().upper() for a, _ in pairs],
+                    {"Ticker": [_norm_ticker(a) for a, _ in pairs],
                      "Weight %": [float(b) for _, b in pairs]})
                 frame = frame[(frame["Ticker"] != "")
                               & (frame["Weight %"] > 0)]
@@ -488,12 +591,20 @@ if tool == "Asset Mix":
                 _set_holdings(presets.preset_frame(name))
         up = st.file_uploader("Load config (JSON)", type="json",
                               key="cfg_upload")
-        if up is not None and st.session_state.get("_cfg_loaded") != up.name:
+        # Key on content, not filename: re-uploading an edited file
+        # under the same name must reload it.
+        _up_key = None
+        if up is not None:
+            import hashlib
+            _up_key = (up.name, up.size,
+                       hashlib.md5(up.getvalue()).hexdigest())
+        if up is not None and st.session_state.get("_cfg_loaded") != _up_key:
             try:
                 cfg = presets.config_from_json(
-                    up.read().decode("utf-8"))
+                    up.getvalue().decode("utf-8"))
                 _set_holdings(cfg["holdings"])
-                st.session_state["capital"] = cfg["capital"]
+                # capital widget is int-stepped; config stores a float.
+                st.session_state["capital"] = int(round(cfg["capital"]))
                 for k, allowed in (
                         ("lookback", list(PERIODS)),
                         ("rebalance", ["Monthly", "Quarterly", "Annual",
@@ -501,7 +612,7 @@ if tool == "Asset Mix":
                         ("benchmark", ["SPY", "60/40 (SPY/BND)", "None"])):
                     if cfg[k] in allowed:
                         st.session_state[k] = cfg[k]
-                st.session_state["_cfg_loaded"] = up.name
+                st.session_state["_cfg_loaded"] = _up_key
             except Exception:
                 st.warning("Could not read that config file.")
     with st.sidebar.expander("Compare mixes (slots A / B / C)",
@@ -516,8 +627,7 @@ if tool == "Asset Mix":
                 _raw = st.session_state.get("_last_edited",
                                             DEFAULT_HOLDINGS)
                 _cf = _raw.copy()
-                _cf["Ticker"] = (_cf["Ticker"].astype(str).str.strip()
-                                 .str.upper())
+                _cf["Ticker"] = _cf["Ticker"].map(_norm_ticker)
                 _cf = _cf[(_cf["Ticker"] != "") & (_cf["Ticker"] != "NAN")]
                 _cf["Weight %"] = pd.to_numeric(
                     _cf["Weight %"], errors="coerce").fillna(0)
@@ -537,9 +647,14 @@ if tool == "Asset Mix":
                     st.session_state["mix_slots"] = _slots
             _cur = _slots.get(_slot)
             st.caption(f"{_slot}: {_cur.get('label') if _cur else 'empty'}")
-    _pending = st.session_state.get("_pending_holdings")
+    # Consume a pending frame (preset / config / share link) once into
+    # the stable editor seed, then clear it — leaving _pending_holdings
+    # set forever meant it was never distinguishable from a fresh one.
+    _pending = st.session_state.pop("_pending_holdings", None)
+    if _pending is not None:
+        st.session_state["_editor_seed"] = _pending
     edited = st.sidebar.data_editor(
-        _pending if _pending is not None else DEFAULT_HOLDINGS,
+        st.session_state.get("_editor_seed", DEFAULT_HOLDINGS),
         num_rows="dynamic", width="stretch",
         column_config={
             "Ticker": st.column_config.TextColumn("Ticker", max_chars=10),
@@ -562,7 +677,7 @@ if tool == "Asset Mix":
         key="benchmark")
 
     hold = edited.copy()
-    hold["Ticker"] = hold["Ticker"].astype(str).str.strip().str.upper()
+    hold["Ticker"] = hold["Ticker"].map(_norm_ticker)
     hold = hold[(hold["Ticker"] != "") & (hold["Ticker"] != "NAN")]
     hold["Weight %"] = pd.to_numeric(hold["Weight %"], errors="coerce").fillna(0)
     hold = hold[hold["Weight %"] > 0]
@@ -596,9 +711,11 @@ if tool == "Asset Mix":
     if any(st.query_params.get(k) != v for k, v in _new_qp.items()):
         for _k, _v in _new_qp.items():
             st.query_params[_k] = _v
-    _share_url = (f"{SHARE_BASE}/?tickers={_tickers_q}"
-                  f"&capital={capital}&lookback={lookback}"
-                  f"&rebalance={rebalance}&benchmark={benchmark}")
+    # Percent-encode every value: benchmark "60/40 (SPY/BND)" carries
+    # spaces and a slash that break the pasted link unencoded.
+    # st.query_params decodes on read, so old unencoded links still parse.
+    _share_url = SHARE_BASE + "/?" + "&".join(
+        f"{_k}={quote(str(_v), safe='')}" for _k, _v in _new_qp.items())
     st.sidebar.caption("Share link (encodes this mix):")
     st.sidebar.code(_share_url, language=None)
 
@@ -610,15 +727,18 @@ if tool == "Asset Mix":
 
     with st.spinner("Fetching market data…"):
         try:
-            closes = load_closes(tuple(sorted(needed)), PERIODS[lookback])
-        except RuntimeError:
+            _raw_closes = load_closes(tuple(sorted(needed)),
+                                      PERIODS[lookback])
+        except RuntimeError as e:
             # load_closes raises on total failure or a partial frame (the
             # latter is never cached, so the next visit retries fresh).
-            st.error("Market data is temporarily unavailable — please try "
-                     "again in a minute.")
+            # Surface the cause — it names the missing ticker, so a typo
+            # is fixable instead of a generic dead end.
+            st.error(f"Market data is temporarily unavailable — {e} "
+                     "Please check the tickers and try again in a minute.")
             st.stop()
 
-    closes = closes.dropna()
+    closes = _raw_closes.dropna()
     if closes.empty:
         st.error("Market data is temporarily unavailable — please try again "
                  "in a minute.")
@@ -641,26 +761,33 @@ if tool == "Asset Mix":
         bench_series["60/40"] = (1 + b_rets).cumprod() * capital
 
     s = mix_stats(growth, port_rets)
+    _wnote = _window_note(_raw_closes, closes)
+    if _wnote:
+        st.caption(_wnote)
     c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Total return", f"{s['Total return']:.1%}")
-    c2.metric("CAGR", f"{s['CAGR']:.1%}")
-    c3.metric("Volatility", f"{s['Volatility (ann.)']:.1%}")
-    c4.metric("Max drawdown", f"{s['Max drawdown']:.1%}")
+    c1.metric("Total return", _pct(s['Total return']))
+    c2.metric("CAGR", _pct(s['CAGR']))
+    c3.metric("Volatility", _pct(s['Volatility (ann.)']))
+    c4.metric("Max drawdown", _pct(s['Max drawdown']))
     c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Sharpe (rf=0)", f"{s['Sharpe (rf=0)']:.2f}")
-    c2.metric("Best year", f"{s['Best year']:.1%}")
-    c3.metric("Worst year", f"{s['Worst year']:.1%}")
+    c1.metric("Sharpe (rf=0)", f"{s['Sharpe (rf=0)']:.2f}"
+              if pd.notna(s['Sharpe (rf=0)']) else "—")
+    c2.metric("Best year", _pct(s['Best year']))
+    c3.metric("Worst year", _pct(s['Worst year']))
     c4.metric("Holdings", f"{len(weights)}")
 
     if rebalance != "None":
         _nr_rets, _ = simulate(prices, weights, "None")
         _nr_growth = (1 + _nr_rets).cumprod() * capital
         _ns = mix_stats(_nr_growth, _nr_rets)
+        _cagr_txt = (f"CAGR {_pct(s['CAGR'])} vs {_pct(_ns['CAGR'])} "
+                     f"({s['CAGR'] - _ns['CAGR']:+.1%}), "
+                     if pd.notna(s['CAGR']) and pd.notna(_ns['CAGR'])
+                     else "")
         st.info(
             f"**Rebalancing check** — {rebalance.lower()} rebalancing vs "
-            f"never rebalancing, same mix and window: CAGR "
-            f"{s['CAGR']:.1%} vs {_ns['CAGR']:.1%} "
-            f"({s['CAGR'] - _ns['CAGR']:+.1%}), total return "
+            f"never rebalancing, same mix and window: {_cagr_txt}"
+            f"total return "
             f"{s['Total return']:.1%} vs {_ns['Total return']:.1%} "
             f"({s['Total return'] - _ns['Total return']:+.1%}).")
 
@@ -795,8 +922,7 @@ if tool == "Asset Mix":
     roll = port_rets.rolling(TRADING_DAYS)
     roll_sharpe = roll.mean() / roll.std() * np.sqrt(TRADING_DAYS)
     roll_vol = roll.std() * np.sqrt(TRADING_DAYS)
-    roll_dd = growth.rolling(TRADING_DAYS).apply(
-        lambda w: float((w / w.cummax() - 1).min()), raw=False)
+    roll_dd = _rolling_max_dd(growth)
     bench_roll = {}
     for name, bs in bench_series.items():
         br = bs.pct_change().dropna()
@@ -805,8 +931,7 @@ if tool == "Asset Mix":
         bench_roll[name] = (
             broll.mean() / broll.std() * np.sqrt(TRADING_DAYS),
             broll.std() * np.sqrt(TRADING_DAYS),
-            bg.rolling(TRADING_DAYS).apply(
-                lambda w: float((w / w.cummax() - 1).min()), raw=False),
+            _rolling_max_dd(bg),
         )
     for title, pser, bidx, fmt in (
             ("Sharpe", roll_sharpe, 0, ".2f"),
@@ -831,7 +956,7 @@ if tool == "Asset Mix":
         st.caption("Not enough history for a 12-month simulation — "
                    "pick a longer lookback.")
     else:
-        paths = mc.simulate(monthly)
+        paths = _mc_paths(monthly)
         b = mc.bands(paths)
         mstats = mc.ending_stats(paths, capital)
         m1, m2, m3, m4 = st.columns(4)
@@ -863,10 +988,11 @@ if tool == "Asset Mix":
                            legend=dict(orientation="h", y=1.05))
         st.plotly_chart(mfig, width="stretch")
         st.caption("2,000 paths; monthly steps resampled with replacement "
-                   "from this portfolio's own history. Buy-and-hold assumed "
-                   "within each path (rebalance not modeled); no fees, "
-                   "taxes, or contributions. A planning range, not a "
-                   "prediction.")
+                   "from this portfolio's own history — those monthly "
+                   "returns already embed the selected rebalance rule; "
+                   "no further rebalancing is modeled inside a simulated "
+                   "month. No fees, taxes, or contributions. A planning "
+                   "range, not a prediction.")
 
     st.subheader("Stress replay — named regimes")
     st.caption("This mix, at its target weights with the selected "
@@ -875,15 +1001,15 @@ if tool == "Asset Mix":
                "the lookback above.")
     try:
         _maxcloses = load_closes(tuple(sorted(weights.index)), "max")
-    except RuntimeError:
-        _maxcloses = None
+        _stress_err = None
+    except RuntimeError as e:
+        _maxcloses, _stress_err = None, e
     if _maxcloses is None:
-        st.caption("Full-history data is unavailable right now — stress "
-                   "replay skipped.")
+        st.caption(f"Full-history data is unavailable right now "
+                   f"({_stress_err}) — stress replay skipped.")
     else:
         with st.spinner("Replaying stress episodes…"):
-            _eps = stress.episode_results(_maxcloses, weights, rebalance,
-                                          simulate)
+            _eps = _stress_results(_maxcloses, weights, rebalance)
         _erows = []
         for _r in _eps:
             _erows.append({
@@ -933,15 +1059,19 @@ if tool == "Asset Mix":
             elif benchmark == "SPY":
                 _need.add("SPY")
             try:
-                _ccloses = load_closes(tuple(sorted(_need)),
-                                       PERIODS[lookback])
-            except RuntimeError:
-                _ccloses = None
-            if _ccloses is None:
-                st.caption("Market data is unavailable for the "
-                           "comparison right now.")
+                _craw = load_closes(tuple(sorted(_need)),
+                                    PERIODS[lookback])
+                _cerr = None
+            except RuntimeError as e:
+                _craw, _cerr = None, e
+            if _craw is None:
+                st.caption(f"Market data is unavailable for the "
+                           f"comparison right now ({_cerr}).")
             else:
-                _ccloses = _ccloses.dropna()
+                _ccloses = _craw.dropna()
+                _cwnote = _window_note(_craw, _ccloses)
+                if _cwnote:
+                    st.caption(_cwnote)
                 _curves, _mrows = {}, {}
                 for _k in _chosen:
                     _hf = _slots_now[_k]["holdings"]
@@ -1037,10 +1167,13 @@ elif tool == "Strategy Tester":
     gl.show_glossary("Strategy Tester")
 
     st.sidebar.header("Strategy")
-    ticker = st.sidebar.text_input("Ticker", value="SPY").strip().upper()
+    ticker = _norm_ticker(st.sidebar.text_input("Ticker", value="SPY"))
     strat_name = st.sidebar.selectbox("Strategy", list(stg.STRATEGIES))
-    dte = st.sidebar.number_input("Days to expiry", min_value=7, max_value=365,
-                                  value=30, step=5)
+    dte = st.sidebar.number_input(
+        "Days to expiry (trading days)", min_value=7, max_value=365,
+        value=30, step=5,
+        help="Trading days, not calendar days: 30 trading days is "
+             "about 42 calendar days.")
     lookback = st.sidebar.selectbox("Lookback", list(PERIODS), index=2)
     vol_mode = st.sidebar.radio(
         "Volatility",
@@ -1063,9 +1196,9 @@ elif tool == "Strategy Tester":
     with st.spinner("Fetching market data…"):
         try:
             closes = load_closes((ticker,), PERIODS[lookback])
-        except RuntimeError:
-            st.error(f"Couldn't fetch data for {ticker} — please try again "
-                     "in a minute.")
+        except RuntimeError as e:
+            st.error(f"Couldn't fetch data for {ticker} — {e} "
+                     "Please check the symbol and try again in a minute.")
             st.stop()
     prices = closes[ticker].dropna()
     _closes_asof = prices.index.max().date()
@@ -1073,30 +1206,45 @@ elif tool == "Strategy Tester":
     mode = "fixed" if vol_mode == "Fixed IV" else "realized"
     eff_iv = fixed_iv
     live_note = None
+    _iv_desc = None
     if vol_mode == "Live ATM IV (option chain)":
-        _live_iv = None
+        _live_iv, _iv_src = None, None
         try:
             _lchain, _lspot, _, _src = load_chain_bundle(ticker)
             _lexps = [e for e in vol.expiries(_lchain) if vol.dte(e) >= 1]
             if _lexps and _lspot:
                 _live_iv = vol.atm_iv(_lchain, _lexps[0], _lspot)
+                _iv_src = f"{_src} chain, quotes ~15 min delayed"
         except RuntimeError:
             _live_iv = None
+        if not _live_iv:
+            # Same archive fallback Options Analytics has: on Yahoo-429
+            # days the archived chain still gives an ATM IV, labelled
+            # with its snapshot date instead of dropping to realized.
+            _arch = load_archived_chain(ticker)
+            if _arch is not None:
+                _achain, _aspot, _asnap = _arch
+                _aexps = [e for e in vol.expiries(_achain)
+                          if vol.dte(e) >= 1]
+                if _aexps and _aspot:
+                    _live_iv = vol.atm_iv(_achain, _aexps[0], _aspot)
+                    _iv_src = f"archived chain as of {_asnap}"
         if _live_iv:
             mode, eff_iv = "fixed", float(_live_iv)
+            _iv_desc = f"ATM IV {eff_iv:.1%} ({_iv_src}) held fixed"
             live_note = (
-                f"Live ATM IV for {ticker}: {_live_iv:.1%} (front expiry, "
-                "CBOE delayed chain). It is applied as the fixed vol for "
-                "the whole run — today's IV held constant, not a "
+                f"ATM IV for {ticker}: {_live_iv:.1%} (front expiry, "
+                f"{_iv_src}). It is applied as the fixed vol for "
+                "the whole run — that IV held constant, not a "
                 "historical IV series.")
-            st.sidebar.success(f"Live ATM IV: {_live_iv:.1%}")
+            st.sidebar.success(f"ATM IV: {_live_iv:.1%} ({_iv_src})")
         else:
             st.sidebar.warning(
-                f"Couldn't fetch a live chain IV for {ticker} — falling "
-                "back to trailing 63d realized vol.")
+                f"Couldn't fetch a chain IV for {ticker} (live or "
+                "archived) — falling back to trailing 63d realized vol.")
     with st.spinner("Running backtest…"):
-        trades = stg.backtest(prices, strat_name, int(dte), rf, mode, eff_iv,
-                              commission, slippage)
+        trades = _backtest_cached(prices, strat_name, int(dte), rf, mode,
+                                  eff_iv, commission, slippage)
     if trades.empty:
         st.warning("Not enough history for these settings.")
         st.stop()
@@ -1152,7 +1300,7 @@ elif tool == "Strategy Tester":
                "every strategy. Comparison figures are gross of commissions "
                "and slippage; net figures are shown per strategy above.")
     with st.spinner("Running all strategies…"):
-        comp = scmp.compare_all(prices, int(dte), rf, mode, eff_iv)
+        comp = _compare_cached(prices, int(dte), rf, mode, eff_iv)
     if not comp.empty:
         disp = comp.copy()
         for pc in ["Total return", "CAGR", "Max drawdown", "Win rate"]:
@@ -1184,15 +1332,24 @@ elif tool == "Strategy Tester":
 
     _vol_desc = ("trailing 63-day realized vol" if mode == "realized"
                  else f"fixed {eff_iv:.0%} IV")
-    if live_note:
-        _vol_desc = f"live ATM IV {eff_iv:.1%} held fixed across the run"
+    if _iv_desc:
+        _vol_desc = _iv_desc + " across the run"
     st.caption(
         "Modeled with Black-Scholes (European options, "
         f"{_vol_desc}, "
-        f"r={rf:.1%}). Strikes set by delta target at entry; positions held "
-        "to expiry, rolled immediately. No bid/ask spread, no commissions, "
-        "no early exercise. Fixed size (1 contract / 100 shares), "
-        "non-compounded. Hypothetical backtest — not investment advice.")
+        f"r={rf:.1%}, dividend yield q=0). Underlying prices are "
+        "dividend-adjusted closes, so with q=0 in the pricer, "
+        "covered-call and cash-secured-put economics on dividend "
+        "payers are flattered. Strikes set by delta target at entry; "
+        f"positions held to expiry ({int(dte)} trading days, about "
+        f"{round(int(dte) * 7 / 5)} calendar days), rolled immediately. "
+        "Gross figures exclude costs; net figures deduct "
+        f"${commission:.2f}/contract/side commission + "
+        f"${slippage:.2f}/share/side slippage on open and close "
+        "(stock legs carry no commission). No bid/ask spread beyond "
+        "that slippage, no early exercise. Fixed size (1 contract / "
+        "100 shares), non-compounded. Hypothetical backtest — not "
+        "investment advice.")
 
 # ========================= OPTIONS ANALYTICS =========================
 elif tool == "Options Analytics":
@@ -1204,7 +1361,7 @@ elif tool == "Options Analytics":
     gl.show_glossary("Options Analytics")
 
     st.sidebar.header("Chain")
-    oa_ticker = st.sidebar.text_input("Ticker", value="NVDA").strip().upper()
+    oa_ticker = _norm_ticker(st.sidebar.text_input("Ticker", value="NVDA"))
 
     if not oa_ticker:
         st.warning("Enter a ticker.")
@@ -1234,8 +1391,8 @@ elif tool == "Options Analytics":
                               "unavailable")
             st.info(f"Live chain unavailable — showing the latest archived "
                     f"chain (as of {snap}).")
-        q = div_yield(oa_ticker)
-        rf = risk_free_rate()
+        q, _q_fallback = div_yield(oa_ticker)
+        rf, _rf_fallback = risk_free_rate()
 
     exp_list = [e for e in vol.expiries(chain) if vol.dte(e) >= 1]
     if not exp_list:
@@ -1275,6 +1432,15 @@ elif tool == "Options Analytics":
                            height=340, margin=dict(t=10, b=10, l=10, r=10),
                            legend=dict(orientation="h", y=1.05))
         st.plotly_chart(sfig, width="stretch")
+        _exp_chain = chain[chain["expiry"] == exp]
+        _no_bid = int(((_exp_chain["iv"].notna())
+                       & (_exp_chain["iv"] > 0) & (_exp_chain["iv"] < 5)
+                       & (_exp_chain["bid"].fillna(0) <= 0)).sum())
+        if _no_bid:
+            st.caption(f"{_no_bid} contracts for this expiry carry a "
+                       "listed IV but no bid and are excluded from the "
+                       "smile and greeks — the no-bid wings are not "
+                       "plotted.")
     with right:
         st.subheader("Term structure — ATM IV")
         tfig = go.Figure()
@@ -1341,13 +1507,17 @@ elif tool == "Options Analytics":
         st.plotly_chart(pfig, width="stretch")
         _rank_src = ("today's live" if ivp.get("live")
                      else "the latest archived")
+        _hist = ivh.load_history()
+        _arch_names = (sorted(_hist["ticker"].astype(str).unique())
+                       if _hist is not None and not _hist.empty else [])
         st.caption(f"ATM IV vs its own history — series accrues from "
                    f"{ivp.get('start', ivp['as_of'])}: {ivp['n']} daily "
                    f"chain snapshots, as of {ivp['as_of']}. The percentile "
                    f"ranks {_rank_src} ATM IV against that series. "
                    f"0 = cheapest on record, 100 = richest. History covers "
-                   f"the six archived names (NVDA, AMD, MU, AAPL, META, "
-                   f"GOOG); other tickers show no panel.")
+                   f"the {len(_arch_names)} archived names "
+                   f"({', '.join(_arch_names)}); other tickers show no "
+                   f"panel.")
 
     st.subheader("Gamma exposure (GEX)")
     st.caption("Dealer positioning: long calls / short puts. Positive GEX "
@@ -1453,8 +1623,12 @@ elif tool == "Options Analytics":
     else:
         exercise_note = ("Listed equity options are American-style, so "
                          "deep-ITM greeks are approximate.")
+    _rf_txt = (f"r={rf:.1%} (fallback — T-bill fetch failed)"
+               if _rf_fallback else f"r={rf:.1%} (3M T-bill)")
+    _q_txt = (f"q={q:.2%} (fallback — dividend-yield fetch failed)"
+              if _q_fallback else f"q={q:.2%}")
     st.caption(f"{_chain_caption} · "
-               f"r={rf:.1%} (3M T-bill), q={q:.2%} · Greeks via Black-Scholes "
+               f"{_rf_txt}, {_q_txt} · Greeks via Black-Scholes "
                f"(European); {exercise_note} Not investment advice.")
 
 

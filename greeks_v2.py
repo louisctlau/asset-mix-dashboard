@@ -101,20 +101,3 @@ def greeks(S: float, K: float, T: float, r: float, q: float, sig: float,
     return out
 
 
-def implied_vol(px: float, S: float, K: float, T: float, r: float, q: float,
-                kind: str) -> float | None:
-    """Implied vol by bisection; None if the price is not bracketable."""
-    if T <= 0 or px <= 0:
-        return None
-    lo, hi = 1e-4, 5.0
-    p_lo = price(S, K, T, r, q, lo, kind)
-    p_hi = price(S, K, T, r, q, hi, kind)
-    if not (p_lo <= px <= p_hi):
-        return None
-    for _ in range(80):
-        mid = (lo + hi) / 2.0
-        if price(S, K, T, r, q, mid, kind) < px:
-            lo = mid
-        else:
-            hi = mid
-    return (lo + hi) / 2.0

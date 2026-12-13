@@ -1,6 +1,6 @@
 """Side-by-side comparison of all STRATEGIES on the same inputs.
 
-Reuses strategy.backtest / strategy.trade_stats. Sharpe is computed on
+Reuses strategy_v4.backtest / strategy_v4.trade_stats. Sharpe is computed on
 per-trade returns (P&L / first-trade capital), annualized by trades-per-year;
 CAGR from the equity curve over the trade window.
 """
@@ -9,7 +9,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-import strategy_v3 as stg
+import strategy_v4 as stg
 
 TRADING_DAYS = 252
 

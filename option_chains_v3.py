@@ -33,11 +33,9 @@ from datetime import date
 import pandas as pd
 import yfinance as yf
 
-import greeks as _gk
+import greeks_v2 as _gk
 from yahoo_session import TimeoutSession as _TimeoutSession
 
-TICKERS = ["NVDA", "AMD", "MU", "AAPL", "META", "GOOG"]  # archive universe;
-# the app itself accepts any ticker with a listed option chain.
 CBOE_URL = "https://cdn.cboe.com/api/global/delayed_quotes/options/{}.json"
 
 # Index options need CBOE's underscore-prefixed symbols; Yahoo quotes the

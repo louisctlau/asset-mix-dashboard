@@ -464,6 +464,11 @@ if tool == "Asset Mix":
                 _cf["Weight %"] = pd.to_numeric(
                     _cf["Weight %"], errors="coerce").fillna(0)
                 _cf = _cf[_cf["Weight %"] > 0]
+                # Same duplicate-ticker merge as the main cleanup below:
+                # a saved slot with a repeated symbol would crash the
+                # comparison's simulate() the same way.
+                _cf = (_cf.groupby("Ticker", sort=False, as_index=False)
+                       ["Weight %"].sum())
                 if not _cf.empty:
                     _slots[_slot] = {
                         "holdings": _cf.reset_index(drop=True),
@@ -503,6 +508,12 @@ if tool == "Asset Mix":
     hold = hold[(hold["Ticker"] != "") & (hold["Ticker"] != "NAN")]
     hold["Weight %"] = pd.to_numeric(hold["Weight %"], errors="coerce").fillna(0)
     hold = hold[hold["Weight %"] > 0]
+    # Merge duplicate tickers (same symbol entered twice in the editor,
+    # or repeated via share link / preset / config upload) by summing
+    # weights, keeping first-occurrence order. Unmerged, weights gets a
+    # duplicate index and simulate() dies with InvalidIndexError.
+    hold = (hold.groupby("Ticker", sort=False, as_index=False)["Weight %"]
+            .sum())
     if hold.empty:
         st.warning("Add at least one holding with a positive weight.")
         st.stop()

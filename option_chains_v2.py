@@ -31,10 +31,10 @@ import urllib.request
 from datetime import date
 
 import pandas as pd
-import requests
 import yfinance as yf
 
 import greeks as _gk
+from yahoo_session import TimeoutSession as _TimeoutSession
 
 TICKERS = ["NVDA", "AMD", "MU", "AAPL", "META", "GOOG"]  # archive universe;
 # the app itself accepts any ticker with a listed option chain.
@@ -104,16 +104,6 @@ def _dedupe(df: pd.DataFrame) -> pd.DataFrame:
               .sort_values(["_vol", "_oi"], ascending=False)
               .drop_duplicates(subset=["expiry", "strike", "option_type"])
               .drop(columns=["_vol", "_oi"]).reset_index(drop=True))
-
-
-class _TimeoutSession(requests.Session):
-    """requests session with a per-request timeout. yfinance passes no
-    timeout of its own, so a tarpitted Yahoo request can hang a tab
-    indefinitely; every Yahoo call through this session is capped."""
-
-    def request(self, *args, **kwargs):
-        kwargs.setdefault("timeout", 15)
-        return super().request(*args, **kwargs)
 
 
 def _curl_session():

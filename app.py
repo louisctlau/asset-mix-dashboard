@@ -10,7 +10,9 @@ Options Analytics: greeks (delta, gamma, theta, vanna, charm) and the
 volatility surface (smile, skew, term structure) on the live CBOE delayed
 option chain.
 """
+import time
 from datetime import date, datetime, timezone
+from zoneinfo import ZoneInfo
 from pathlib import Path
 
 import numpy as np
@@ -20,7 +22,7 @@ import plotly.graph_objects as go
 import streamlit as st
 import yfinance as yf
 
-import option_chains as chains
+import option_chains_v2 as chains
 import gex_v2 as gex
 import strategy_v3 as stg
 import volsurface as vol
@@ -29,7 +31,8 @@ import iv_history_v3 as ivh
 import montecarlo as mc
 import presets
 import strategy_compare as scmp
-import lookthrough as lt
+import lookthrough_v2 as lt
+from yahoo_session import TimeoutSession
 import stress
 
 st.set_page_config(page_title="Portfolio Lab", layout="wide")
@@ -57,10 +60,79 @@ DEFAULT_HOLDINGS = pd.DataFrame(
     {"Ticker": ["SPY", "QQQ", "BND", "GLD"], "Weight %": [50.0, 10.0, 30.0, 10.0]}
 )
 
+def _toronto_today() -> date:
+    return datetime.now(ZoneInfo("America/Toronto")).date()
+
+
+def _business_days_elapsed(d: date, today: date) -> int:
+    """Weekdays in [d, today): Fri->Mon is 1, Fri->Tue is 2."""
+    if today <= d:
+        return 0
+    return int(np.busday_count(d, today))
+
+
+def _stale_archive_sources(today, hist_date, chain_date):
+    """Archive sources more than 2 trading days old (2026-12-12).
+
+    Trading-day threshold, not the audited 3 calendar days: a Friday
+    snapshot is 3 calendar days old every Monday and 4 after a long
+    weekend, so a calendar rule false-alarms on schedule. More than
+    2 trading days elapsed means at least two weekday archive runs
+    were missed (Fri snapshot still latest on Wednesday), which a
+    live hourly job cannot produce outside a multi-day holiday.
+    """
+    out = []
+    for label, d in (("options history", hist_date),
+                     ("archived chain", chain_date)):
+        if d is not None:
+            age = _business_days_elapsed(d, today)
+            if age > 2:
+                out.append((label, d, age))
+    return out
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def _archived_chain_snapshot_date():
+    """Snapshot date of the bundled archived chain, or None.
+
+    Reads the repo copy of data/latest_gex_chains.csv — the hourly
+    archive job pushes it and Streamlit Cloud redeploys, so if the
+    job dies the bundled date freezes and the alarm below fires.
+    """
+    try:
+        df = pd.read_csv(Path(__file__).resolve().parent / "data"
+                         / "latest_gex_chains.csv",
+                         usecols=["snapshot_date"])
+        return pd.to_datetime(df["snapshot_date"]).max().date()
+    except Exception:
+        return None
+
+
+def _archive_dates():
+    """(options_history max date, archived-chain snapshot date)."""
+    hist = ivh.load_history()
+    hist_date = (pd.to_datetime(hist["date"]).max().date()
+                 if hist is not None and not hist.empty else None)
+    return hist_date, _archived_chain_snapshot_date()
+
+
+_hist_date, _chain_date = _archive_dates()
+_stale = _stale_archive_sources(_toronto_today(), _hist_date, _chain_date)
+_closes_asof = None  # last daily-close date, set by Asset Mix / Strategy
+
 st.sidebar.header("Tool")
 tool = st.sidebar.radio("Tool",
                         ["Asset Mix", "Strategy Tester", "Options Analytics"],
                         label_visibility="collapsed")
+
+if _stale:
+    st.sidebar.warning(
+        "⚠️ Options archive stale — "
+        + "; ".join(f"{label} latest {d:%b %d, %Y} "
+                    f"({age} trading days old)"
+                    for label, d, age in _stale)
+        + ". The hourly archive job may be down; the archive fallback "
+          "and history panels are frozen at those dates.")
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
@@ -75,13 +147,24 @@ def load_closes(tickers: tuple, period: str) -> pd.DataFrame:
     last_err = None
     data = None
     for _ in range(3):
+        _t0 = time.monotonic()
         try:
+            # Bounded session (15s/request): a tarpitted Yahoo response
+            # must fail, not hang the tab (2026-12-12; the chain fetch
+            # was bounded first, this call was not).
             data = yf.download(list(tickers), period=period, auto_adjust=True,
-                               progress=False)
+                               progress=False, session=TimeoutSession(15))
             break
         except Exception as e:  # transient Yahoo failure; retry
             last_err = e
+            if time.monotonic() - _t0 >= 10:
+                # Slow failure (timeout/tarpit): never retry it — three
+                # 15s timeouts would hang the tab for ~45s. Fast
+                # failures (429 etc.) still get their retries.
+                break
     else:
+        raise RuntimeError(f"Yahoo Finance fetch failed: {last_err}")
+    if data is None:
         raise RuntimeError(f"Yahoo Finance fetch failed: {last_err}")
     if isinstance(data.columns, pd.MultiIndex):
         closes = data["Close"]
@@ -166,36 +249,10 @@ def load_archived_chain(ticker: str):
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
-def load_atm_iv_30d() -> dict | None:
-    """Historical 30-day constant-maturity ATM IV, per ticker.
-
-    Reads data/atm_iv_30d.csv (built by scripts/build_atm_iv_30d.py from
-    the daily options-chain archive). Returns {ticker: Series indexed by
-    Timestamp -> IV as a fraction}, or None if the file is missing or
-    unreadable. Never raises — the caller falls back to realised vol.
-    Coverage: 2026-09-28–2026-11-10 for the six single names, SPY only
-    from 2026-10-10, and 2026-10-19 is a permanent archive gap.
-    """
-    try:
-        csv = Path(__file__).resolve().parent / "data" / "atm_iv_30d.csv"
-        df = pd.read_csv(csv, parse_dates=["date"])
-    except Exception:
-        return None
-    if df.empty or "atm_iv_30d" not in df.columns:
-        return None
-    out = {}
-    for tick, sub in df.groupby("ticker"):
-        s = sub.set_index("date")["atm_iv_30d"].sort_index()
-        s.index = pd.to_datetime(s.index).normalize()
-        out[str(tick).upper()] = s
-    return out or None
-
-
-@st.cache_data(ttl=86400, show_spinner=False)
 def risk_free_rate() -> float:
     """3M T-bill yield (^IRX) as a fraction; 4% on any failure."""
     try:
-        hist = yf.Ticker("^IRX").history(period="5d")
+        hist = yf.Ticker("^IRX", session=TimeoutSession(15)).history(period="5d")
         if not hist.empty:
             y = float(hist["Close"].iloc[-1]) / 100.0
             if 0.0 < y < 0.25:
@@ -216,7 +273,8 @@ def div_yield(ticker: str) -> float:
     """
     try:
         _, yahoo_sym = chains.resolve_ticker(ticker)
-        y = yf.Ticker(yahoo_sym).info.get("trailingAnnualDividendYield") or 0.0
+        y = (yf.Ticker(yahoo_sym, session=TimeoutSession(15))
+             .info.get("trailingAnnualDividendYield") or 0.0)
         return min(max(float(y), 0.0), 0.25)
     except Exception:
         return 0.0
@@ -298,7 +356,7 @@ def next_earnings(ticker: str):
     """
     try:
         _, yahoo_sym = chains.resolve_ticker(ticker)
-        cal = yf.Ticker(yahoo_sym).calendar
+        cal = yf.Ticker(yahoo_sym, session=TimeoutSession(15)).calendar
         dates = []
         if isinstance(cal, dict):
             dates = list(cal.get("Earnings Date") or [])
@@ -565,6 +623,7 @@ if tool == "Asset Mix":
         st.error("Market data is temporarily unavailable — please try again "
                  "in a minute.")
         st.stop()
+    _closes_asof = closes.index.max().date()
 
     prices = closes[[t for t in weights.index]]
     port_rets, whist = simulate(prices, weights, rebalance)
@@ -985,8 +1044,7 @@ elif tool == "Strategy Tester":
     lookback = st.sidebar.selectbox("Lookback", list(PERIODS), index=2)
     vol_mode = st.sidebar.radio(
         "Volatility",
-        ["Trailing 63d realized", "Fixed IV", "Live ATM IV (option chain)",
-         "Historical ATM IV (archive)"],
+        ["Trailing 63d realized", "Fixed IV", "Live ATM IV (option chain)"],
         index=0)
     fixed_iv = st.sidebar.number_input("Fixed IV %", min_value=1.0,
                                        max_value=200.0, value=25.0,
@@ -1010,32 +1068,11 @@ elif tool == "Strategy Tester":
                      "in a minute.")
             st.stop()
     prices = closes[ticker].dropna()
+    _closes_asof = prices.index.max().date()
 
     mode = "fixed" if vol_mode == "Fixed IV" else "realized"
     eff_iv = fixed_iv
     live_note = None
-    hist_note = None
-    iv_series = None
-    if vol_mode == "Historical ATM IV (archive)":
-        _hist = load_atm_iv_30d()
-        if _hist is not None and ticker in _hist:
-            iv_series = _hist[ticker]
-            mode = "hist_iv"
-            _d0 = iv_series.index.min().date()
-            _d1 = iv_series.index.max().date()
-            hist_note = (
-                f"Historical 30-day ATM IV for {ticker} from the "
-                f"options-chain archive ({_d0}–{_d1}, 30-day "
-                "constant-maturity interpolation between the expiries "
-                "bracketing 30 DTE). Entry dates with no archive IV — "
-                "before coverage starts, or the 2026-10-19 archive gap — "
-                "fall back to trailing 63d realized vol; the trade log "
-                "marks those rows.")
-            st.sidebar.success(f"Archive ATM IV: {_d0}–{_d1}")
-        else:
-            st.sidebar.warning(
-                f"No archive ATM IV for {ticker} — falling back to "
-                "trailing 63d realized vol.")
     if vol_mode == "Live ATM IV (option chain)":
         _live_iv = None
         try:
@@ -1059,15 +1096,13 @@ elif tool == "Strategy Tester":
                 "back to trailing 63d realized vol.")
     with st.spinner("Running backtest…"):
         trades = stg.backtest(prices, strat_name, int(dte), rf, mode, eff_iv,
-                              commission, slippage, iv_series=iv_series)
+                              commission, slippage)
     if trades.empty:
         st.warning("Not enough history for these settings.")
         st.stop()
     s = stg.trade_stats(trades)
     if live_note:
         st.info(live_note)
-    if hist_note:
-        st.info(hist_note)
 
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Trades", f"{s['Trades']}")
@@ -1117,8 +1152,7 @@ elif tool == "Strategy Tester":
                "every strategy. Comparison figures are gross of commissions "
                "and slippage; net figures are shown per strategy above.")
     with st.spinner("Running all strategies…"):
-        comp = scmp.compare_all(prices, int(dte), rf, mode, eff_iv,
-                                iv_series=iv_series)
+        comp = scmp.compare_all(prices, int(dte), rf, mode, eff_iv)
     if not comp.empty:
         disp = comp.copy()
         for pc in ["Total return", "CAGR", "Max drawdown", "Win rate"]:
@@ -1152,10 +1186,6 @@ elif tool == "Strategy Tester":
                  else f"fixed {eff_iv:.0%} IV")
     if live_note:
         _vol_desc = f"live ATM IV {eff_iv:.1%} held fixed across the run"
-    if hist_note:
-        _vol_desc = ("historical 30-day ATM IV from the options-chain "
-                     "archive (trailing 63d realized vol where the "
-                     "archive has no IV)")
     st.caption(
         "Modeled with Black-Scholes (European options, "
         f"{_vol_desc}, "
@@ -1167,8 +1197,9 @@ elif tool == "Strategy Tester":
 # ========================= OPTIONS ANALYTICS =========================
 elif tool == "Options Analytics":
     st.title("Options Analytics")
-    st.caption("Greeks and the volatility surface on the live "
-               "option chain (~15 min delayed).")
+    st.caption("Greeks and the volatility surface on the option chain "
+               "(Yahoo quotes ~15 min delayed; labelled archive fallback "
+               "when the live fetch fails).")
     show_disclaimer()
     gl.show_glossary("Options Analytics")
 
@@ -1179,11 +1210,13 @@ elif tool == "Options Analytics":
         st.warning("Enter a ticker.")
         st.stop()
 
-    src_note = None
     with st.spinner(f"Fetching {oa_ticker} option chain…"):
         try:
             chain, spot, fetched_at, src = load_chain_bundle(oa_ticker)
-            src_note = f"{src}, ~15 min delayed"
+            _chain_caption = (
+                f"Chain fetched {fetched_at:%H:%M} UTC ({src} — quotes "
+                "~15 min delayed; fetch cached ≤15 min, so up to "
+                "~30 min old)")
         except RuntimeError:
             # Live Yahoo/CBOE fetch failed (Yahoo 429s Streamlit Cloud's
             # shared IPs most days now; CBOE is Cloudflare-blocked) —
@@ -1197,9 +1230,8 @@ elif tool == "Options Analytics":
                          "and try again in a minute.")
                 st.stop()
             chain, spot, snap = arch
-            fetched_at = datetime.now(timezone.utc)
-            src_note = (f"archive, {snap} — live chain "
-                        "unavailable")
+            _chain_caption = (f"Archived chain as of {snap} — live chain "
+                              "unavailable")
             st.info(f"Live chain unavailable — showing the latest archived "
                     f"chain (as of {snap}).")
         q = div_yield(oa_ticker)
@@ -1421,7 +1453,7 @@ elif tool == "Options Analytics":
     else:
         exercise_note = ("Listed equity options are American-style, so "
                          "deep-ITM greeks are approximate.")
-    st.caption(f"Chain as of {fetched_at:%H:%M} UTC ({src_note}) · "
+    st.caption(f"{_chain_caption} · "
                f"r={rf:.1%} (3M T-bill), q={q:.2%} · Greeks via Black-Scholes "
                f"(European); {exercise_note} Not investment advice.")
 
@@ -1431,17 +1463,24 @@ st.sidebar.divider()
 # Data as-of stamp: latest date in the bundled options archive
 # (data/options_history.csv, via the already-cached ivh loader) — derived
 # at runtime, never hardcoded, so it moves forward with each archive
-# rebuild. The archive date is the honest single "data through" date the
-# app itself holds: Yahoo prices are fetched live per tool, so the stamp
-# names the archive explicitly rather than claiming a price date it did
-# not measure. Hidden silently if the archive is missing/unreadable.
-# The delay is stated too (Dec 10, 2026): Yahoo's free quotes are
-# ~15 minutes delayed, so "live" would overstate them.
-_archive = ivh.load_history()
-if _archive is not None and not _archive.empty:
-    _asof = pd.to_datetime(_archive["date"]).max().date()
+# rebuild. The price-freshness claim is scoped per tool (2026-12-12):
+# only Options Analytics sees ~15-min-delayed quotes (and even those
+# sit in a 15-min cache, so up to ~30 min old); Asset Mix and Strategy
+# Tester run on daily closes cached up to 24h, stamped with the last
+# close date actually loaded. Hidden silently if the archive is
+# missing/unreadable.
+if _hist_date is not None:
+    if tool == "Options Analytics":
+        _price_note = ("live chains via Yahoo Finance — quotes ~15 min "
+                       "delayed, cached ≤15 min (up to ~30 min old)")
+    elif _closes_asof is not None:
+        _price_note = (f"prices are Yahoo Finance daily closes through "
+                       f"{_closes_asof:%b %d, %Y}, cached up to 24h")
+    else:
+        _price_note = ("prices are Yahoo Finance daily closes, "
+                       "cached up to 24h")
     st.sidebar.caption(
-        f"Data as of {_asof:%b %d, %Y} · options archive (hourly); "
-        "prices via Yahoo Finance, ~15 min delayed"
+        f"Data as of {_hist_date:%b %d, %Y} · options archive (hourly); "
+        f"{_price_note}"
     )
 st.sidebar.page_link("pages/changelog.py", label="Changelog")

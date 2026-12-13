@@ -51,7 +51,7 @@ def build(out: Path = OUT) -> tuple[Path, str, list[str]]:
     Returns (path, as_of, tickers_written). Raises RuntimeError if no
     ticker returned holdings (existing file left untouched).
     """
-    import lookthrough as lt
+    import lookthrough_v2 as lt
 
     as_of = datetime.now(ZoneInfo("America/Toronto")).date().isoformat()
     rows: list[dict] = []

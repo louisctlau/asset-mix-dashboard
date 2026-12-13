@@ -16,6 +16,8 @@ from __future__ import annotations
 import pandas as pd
 import yfinance as yf
 
+from yahoo_session import TimeoutSession
+
 
 SECTOR_LABELS = {
     "technology": "Technology",
@@ -65,7 +67,7 @@ def fetch_ticker_info(ticker: str) -> dict:
     res: dict = {"kind": "unknown", "holdings": None, "sectors": None,
                  "sector": None}
     try:
-        t = yf.Ticker(sym)
+        t = yf.Ticker(sym, session=TimeoutSession(15))
     except Exception:  # noqa: BLE001
         return res
     # Fund path: top holdings + sector weightings.

@@ -10,13 +10,19 @@ which holdings/sector data was actually returned. Fund top-holdings are
 top-10 disclosures, so the aggregated holdings table sums to less than
 the covered weight — the gap is the funds' remaining holdings and cash,
 reported separately as "unattributed".
+
+2026-12-14: Yahoo 429s the plain requests session outright while the
+Chrome-impersonating curl_cffi session works, so the fetch tries the
+impersonated transport first and the plain session second (shared
+yahoo_session_v2 helpers). Renamed from lookthrough_v2.py for
+Streamlit Cloud freshness.
 """
 from __future__ import annotations
 
 import pandas as pd
 import yfinance as yf
 
-from yahoo_session import TimeoutSession
+from yahoo_session_v2 import yahoo_sessions
 
 
 SECTOR_LABELS = {
@@ -61,13 +67,26 @@ def fetch_ticker_info(ticker: str) -> dict:
              "holdings": DataFrame(symbol, name, pct) | None,
              "sectors": {sector: fraction} | None,
              "sector": str | None}
-    Never raises.
+    Never raises. Tries each Yahoo transport in turn (impersonated
+    first — the plain session 429s since 2026-12-12) and returns the
+    first result that identifies the ticker; "unknown" only when
+    every transport comes back empty.
     """
     sym = ticker.strip().upper()
     res: dict = {"kind": "unknown", "holdings": None, "sectors": None,
                  "sector": None}
+    for session in yahoo_sessions(15):
+        res = _fetch_ticker_info_once(sym, session)
+        if res["kind"] != "unknown":
+            return res
+    return res
+
+
+def _fetch_ticker_info_once(sym: str, session) -> dict:
+    res: dict = {"kind": "unknown", "holdings": None, "sectors": None,
+                 "sector": None}
     try:
-        t = yf.Ticker(sym, session=TimeoutSession(15))
+        t = yf.Ticker(sym, session=session)
     except Exception:  # noqa: BLE001
         return res
     # Fund path: top holdings + sector weightings.

@@ -22,6 +22,13 @@ yfinance itself with the impersonated session rather than hitting the
 endpoint directly. Live chains stay cached 15 min in the app
 (load_chain_bundle ttl=900), so a good fetch serves the window and the
 data is at most 15 minutes delayed.
+
+2026-12-14: the plain session started 429ing outright ("Crumb fetch
+rate-limited") on every Yahoo call while the impersonated session
+kept working, so the transport order flipped — impersonated first,
+plain as fallback — and the session helpers moved to the shared
+yahoo_session_v2 module every other Yahoo call now uses too.
+Renamed from option_chains_v3.py for Streamlit Cloud freshness.
 """
 from __future__ import annotations
 
@@ -34,7 +41,8 @@ import pandas as pd
 import yfinance as yf
 
 import greeks_v2 as _gk
-from yahoo_session import TimeoutSession as _TimeoutSession
+from yahoo_session_v2 import TimeoutSession as _TimeoutSession
+from yahoo_session_v2 import yahoo_sessions as _yahoo_sessions
 
 CBOE_URL = "https://cdn.cboe.com/api/global/delayed_quotes/options/{}.json"
 
@@ -104,26 +112,6 @@ def _dedupe(df: pd.DataFrame) -> pd.DataFrame:
               .drop(columns=["_vol", "_oi"]).reset_index(drop=True))
 
 
-def _curl_session():
-    """Chrome-impersonating session for the second Yahoo transport.
-
-    Returns None when curl_cffi is unavailable — the caller then runs
-    the yfinance-only path. Verified 2026-12-10: yfinance through this
-    session returns expiries, chains and spot normally.
-    """
-    try:
-        from curl_cffi.requests import Session as _CurlSession
-
-        class _CurlTimeoutSession(_CurlSession):
-            def request(self, *args, **kwargs):
-                kwargs.setdefault("timeout", 15)
-                return super().request(*args, **kwargs)
-
-        return _CurlTimeoutSession(impersonate="chrome")
-    except Exception:  # noqa: BLE001 - curl_cffi missing; degrade gracefully
-        return None
-
-
 def _fetch_yahoo(yahoo_sym: str,
                  max_expiries: int = _MAX_EXPIRIES) -> tuple[pd.DataFrame, float]:
     """Full chain from Yahoo Finance option chains (one request/expiry).
@@ -135,15 +123,12 @@ def _fetch_yahoo(yahoo_sym: str,
     request a 15s timeout, and the second attempt runs only when the
     first failed fast. A slow failure is never retried.
 
-    Two transports (2026-12-10): the first attempt uses yfinance's
-    default session; the second runs yfinance through a
-    Chrome-impersonating curl_cffi session, which gets past Yahoo's
-    rate-limit on the shared Cloud IPs when the plain session 429s.
+    Two transports (2026-12-10, order flipped 2026-12-14): the first
+    attempt runs yfinance through a Chrome-impersonating curl_cffi
+    session, which gets past Yahoo's rate-limit when the plain
+    session 429s; the plain bounded session is the fallback.
     """
-    sessions = [_TimeoutSession()]
-    curl = _curl_session()
-    if curl is not None:
-        sessions.append(curl)
+    sessions = _yahoo_sessions()
     last = None
     for attempt, sess in enumerate(sessions):
         t0 = time.monotonic()
@@ -254,8 +239,9 @@ def _fetch_cboe(cboe_sym: str) -> tuple[pd.DataFrame, float | None]:
 def fetch_chain(ticker: str) -> tuple[pd.DataFrame, float | None, str]:
     """Fetch the full chain for one ticker, Yahoo first, CBOE fallback.
 
-    Yahoo runs on two transports (plain yfinance, then yfinance through
-    a Chrome-impersonating curl_cffi session) before CBOE is tried.
+    Yahoo runs on two transports (yfinance through a
+    Chrome-impersonating curl_cffi session, then the plain bounded
+    session) before CBOE is tried.
     Returns (chain DataFrame, underlying price or None, source name).
     Raises RuntimeError if both sources fail.
     """

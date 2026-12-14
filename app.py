@@ -25,7 +25,7 @@ import plotly.graph_objects as go
 import streamlit as st
 import yfinance as yf
 
-import option_chains_v3 as chains
+import option_chains_v4 as chains
 import gex_v3 as gex
 import strategy_v4 as stg
 import volsurface_v2 as vol
@@ -34,8 +34,8 @@ import iv_history_v3 as ivh
 import montecarlo_v2 as mc
 import presets
 import strategy_compare_v2 as scmp
-import lookthrough_v2 as lt
-from yahoo_session import TimeoutSession
+import lookthrough_v3 as lt
+from yahoo_session_v2 import yahoo_sessions
 import stress
 
 st.set_page_config(page_title="Portfolio Lab", layout="wide")
@@ -89,7 +89,8 @@ def _business_days_elapsed(d: date, today: date) -> int:
     return int(np.busday_count(d, today))
 
 
-def _stale_archive_sources(today, hist_date, chain_date):
+def _stale_archive_sources(today, hist_date, chain_date,
+                           holdings_date=None):
     """Archive sources more than 2 trading days old (2026-12-12).
 
     Trading-day threshold, not the audited 3 calendar days: a Friday
@@ -98,10 +99,14 @@ def _stale_archive_sources(today, hist_date, chain_date):
     2 trading days elapsed means at least two weekday archive runs
     were missed (Fri snapshot still latest on Wednesday), which a
     live hourly job cannot produce outside a multi-day holiday.
+    The daily holdings snapshot joined the alarm 2026-12-14: it froze
+    at Dec 11 on the same Yahoo 429 that took closes down, and
+    nothing named it.
     """
     out = []
     for label, d in (("options history", hist_date),
-                     ("archived chain", chain_date)):
+                     ("archived chain", chain_date),
+                     ("holdings snapshot", holdings_date)):
         if d is not None:
             age = _business_days_elapsed(d, today)
             if age > 2:
@@ -126,16 +131,36 @@ def _archived_chain_snapshot_date():
         return None
 
 
+@st.cache_data(ttl=900, show_spinner=False)
+def _holdings_snapshot_date():
+    """As-of date of the bundled holdings snapshot, or None.
+
+    Same bundled-copy logic as the archived chain: the daily job
+    pushes data/latest_holdings.csv and Cloud redeploys, so a dead
+    job freezes the bundled date and the alarm below fires.
+    """
+    try:
+        df = pd.read_csv(Path(__file__).resolve().parent / "data"
+                         / "latest_holdings.csv",
+                         usecols=["as_of"])
+        return pd.to_datetime(df["as_of"]).max().date()
+    except Exception:
+        return None
+
+
 def _archive_dates():
-    """(options_history max date, archived-chain snapshot date)."""
+    """(options_history max date, archived-chain snapshot date,
+    holdings snapshot date)."""
     hist = ivh.load_history()
     hist_date = (pd.to_datetime(hist["date"]).max().date()
                  if hist is not None and not hist.empty else None)
-    return hist_date, _archived_chain_snapshot_date()
+    return (hist_date, _archived_chain_snapshot_date(),
+            _holdings_snapshot_date())
 
 
-_hist_date, _chain_date = _archive_dates()
-_stale = _stale_archive_sources(_toronto_today(), _hist_date, _chain_date)
+_hist_date, _chain_date, _holdings_date = _archive_dates()
+_stale = _stale_archive_sources(_toronto_today(), _hist_date, _chain_date,
+                                _holdings_date)
 _closes_asof = None  # last daily-close date, set by Asset Mix / Strategy
 
 st.sidebar.header("Tool")
@@ -145,11 +170,11 @@ tool = st.sidebar.radio("Tool",
 
 if _stale:
     st.sidebar.warning(
-        "⚠️ Options archive stale — "
+        "⚠️ Archive stale — "
         + "; ".join(f"{label} latest {d:%b %d, %Y} "
                     f"({age} trading days old)"
                     for label, d, age in _stale)
-        + ". The hourly archive job may be down; the archive fallback "
+        + ". The archive job may be down; the archive fallbacks "
           "and history panels are frozen at those dates.")
 
 
@@ -161,40 +186,56 @@ def load_closes(tickers: tuple, period: str) -> pd.DataFrame:
     Partial frames are never returned, so a transient single-ticker gap can
     never be cached and replayed for the full 24h TTL (exceptions raised
     here are not cached by st.cache_data — the next visit retries fresh).
+
+    Two transports (2026-12-14): Yahoo 429s the plain requests session
+    outright ("Crumb fetch rate-limited") while the Chrome-impersonating
+    curl_cffi session works, so attempts run impersonated first, plain
+    second, then one retry of the first transport — the same ≤3 bounded
+    attempts as before, just not all on the dead transport. A slow
+    failure (timeout/tarpit) is never retried on any transport.
     """
+    sessions = yahoo_sessions(15)
+    attempts = sessions + sessions[:1]
     last_err = None
-    data = None
-    for _ in range(3):
+    for session in attempts:
         _t0 = time.monotonic()
         try:
             # Bounded session (15s/request): a tarpitted Yahoo response
             # must fail, not hang the tab (2026-12-12; the chain fetch
             # was bounded first, this call was not).
             data = yf.download(list(tickers), period=period, auto_adjust=True,
-                               progress=False, session=TimeoutSession(15))
-            break
-        except Exception as e:  # transient Yahoo failure; retry
+                               progress=False, session=session)
+        except Exception as e:  # transient Yahoo failure; next transport
             last_err = e
             if time.monotonic() - _t0 >= 10:
                 # Slow failure (timeout/tarpit): never retry it — three
                 # 15s timeouts would hang the tab for ~45s. Fast
                 # failures (429 etc.) still get their retries.
                 break
-    else:
-        raise RuntimeError(f"Yahoo Finance fetch failed: {last_err}")
-    if data is None:
-        raise RuntimeError(f"Yahoo Finance fetch failed: {last_err}")
-    if isinstance(data.columns, pd.MultiIndex):
-        closes = data["Close"]
-    else:  # single ticker
-        closes = data[["Close"]].rename(columns={"Close": tickers[0]})
-    closes = closes.dropna(how="all")
-    missing = [t for t in tickers
-               if t not in closes.columns or closes[t].dropna().empty]
-    if missing:
-        raise RuntimeError(
+            continue
+        try:
+            if isinstance(data.columns, pd.MultiIndex):
+                closes = data["Close"]
+            else:  # single ticker
+                closes = data[["Close"]].rename(
+                    columns={"Close": tickers[0]})
+            closes = closes.dropna(how="all")
+            missing = [t for t in tickers
+                       if t not in closes.columns
+                       or closes[t].dropna().empty]
+        except Exception:  # shapeless response — same as no data
+            missing = list(tickers)
+        if not missing:
+            return closes
+        # Empty/partial frame (the 429 shape: yf.download returns
+        # nothing instead of raising) — try the next transport.
+        last_err = RuntimeError(
             f"Yahoo Finance returned no data for: {', '.join(missing)}")
-    return closes
+        if time.monotonic() - _t0 >= 10:
+            break
+    if isinstance(last_err, RuntimeError):
+        raise last_err
+    raise RuntimeError(f"Yahoo Finance fetch failed: {last_err}")
 
 
 @st.cache_data(ttl=900, show_spinner=False)
@@ -280,16 +321,18 @@ def risk_free_rate() -> tuple[float, bool]:
     """(3M T-bill yield as a fraction, is_fallback).
 
     4% on any failure, flagged so the UI can label it as a fallback
-    instead of printing it as a measured T-bill yield.
+    instead of printing it as a measured T-bill yield. Two transports
+    (2026-12-14): impersonated first — the plain session 429s.
     """
-    try:
-        hist = yf.Ticker("^IRX", session=TimeoutSession(15)).history(period="5d")
-        if not hist.empty:
-            y = float(hist["Close"].iloc[-1]) / 100.0
-            if 0.0 < y < 0.25:
-                return y, False
-    except Exception:
-        pass
+    for session in yahoo_sessions(15):
+        try:
+            hist = yf.Ticker("^IRX", session=session).history(period="5d")
+            if not hist.empty:
+                y = float(hist["Close"].iloc[-1]) / 100.0
+                if 0.0 < y < 0.25:
+                    return y, False
+        except Exception:
+            continue
     return 0.04, True
 
 
@@ -303,15 +346,18 @@ def div_yield(ticker: str) -> tuple[float, bool]:
     field, so q=0 for them (negligible except on long-dated delta) —
     that is a measured zero, not a fallback. Only a failed fetch is
     flagged: q=0 silently moves greeks on dividend payers, so the UI
-    labels it.
+    labels it. Two transports (2026-12-14): impersonated first — the
+    plain session 429s.
     """
-    try:
-        _, yahoo_sym = chains.resolve_ticker(ticker)
-        y = (yf.Ticker(yahoo_sym, session=TimeoutSession(15))
-             .info.get("trailingAnnualDividendYield") or 0.0)
-        return min(max(float(y), 0.0), 0.25), False
-    except Exception:
-        return 0.0, True
+    _, yahoo_sym = chains.resolve_ticker(ticker)
+    for session in yahoo_sessions(15):
+        try:
+            y = (yf.Ticker(yahoo_sym, session=session)
+                 .info.get("trailingAnnualDividendYield") or 0.0)
+            return min(max(float(y), 0.0), 0.25), False
+        except Exception:
+            continue
+    return 0.0, True
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
@@ -386,25 +432,27 @@ def next_earnings(ticker: str):
     """Next earnings date (datetime.date) via Yahoo calendar, or None.
 
     Never raises. The date may be Yahoo's estimate for an unconfirmed
-    quarter — callers must label it as such.
+    quarter — callers must label it as such. Two transports
+    (2026-12-14): impersonated first — the plain session 429s.
     """
-    try:
-        _, yahoo_sym = chains.resolve_ticker(ticker)
-        cal = yf.Ticker(yahoo_sym, session=TimeoutSession(15)).calendar
-        dates = []
-        if isinstance(cal, dict):
-            dates = list(cal.get("Earnings Date") or [])
-        elif cal is not None and hasattr(cal, "loc"):
-            try:
-                dates = list(cal.loc["Earnings Date"])
-            except Exception:
-                dates = []
-        for d in dates:
-            dd = d.date() if hasattr(d, "date") else d
-            if isinstance(dd, date):
-                return dd
-    except Exception:
-        pass
+    _, yahoo_sym = chains.resolve_ticker(ticker)
+    for session in yahoo_sessions(15):
+        try:
+            cal = yf.Ticker(yahoo_sym, session=session).calendar
+            dates = []
+            if isinstance(cal, dict):
+                dates = list(cal.get("Earnings Date") or [])
+            elif cal is not None and hasattr(cal, "loc"):
+                try:
+                    dates = list(cal.loc["Earnings Date"])
+                except Exception:
+                    dates = []
+            for d in dates:
+                dd = d.date() if hasattr(d, "date") else d
+                if isinstance(dd, date):
+                    return dd
+        except Exception:
+            continue
     return None
 
 

@@ -1,5 +1,10 @@
 # Changelog — Portfolio Lab
 
+## 2026-12-17 — latest_gex_chains.csv carries fetched_at_utc (archive caption honesty)
+
+- `scripts/build_latest_gex_chains.py` now includes the archive's `fetched_at_utc` column in data/latest_gex_chains.csv. The file is rebuilt hourly intraday, but consumers could only caption it with the snapshot DATE, implying a close snapshot that might be minutes old; USMS now captions the actual snapshot time in ET. Older archive parquets without the column build with NULLs (consumers fall back to date-only). Extra column is additive — existing readers select by name.
+- CSV rebuilt from the Dec 17 archive in this push: 78,279 rows, snapshot 2026-12-17, fetched_at_utc 15:58–16:00 UTC. Holdings snapshot refreshed alongside (62 rows, as of Dec 17) by the same builder run. app.py unchanged (verified byte-identical to remote before push).
+
 ## 2026-12-14 — Yahoo transport fix: impersonated session first, closes load again
 - Root cause of the Dec 12–14 outage: Yahoo 429s ("Crumb fetch rate-limited") every call on the plain requests session while the Chrome-impersonating curl_cffi session — which the option-chain fetch already used — works from the same machine in the same minute. It was never an endpoint outage or an IP ban; Tier 2 bounded every Yahoo call with the plain session but only the chains had the impersonated transport, so Asset Mix and Strategy Tester (daily closes) went down while Options Analytics survived on chains with its risk-free rate and dividend yield on labelled fallbacks.
 - Every Yahoo call now tries the impersonated transport first and the plain bounded session second (shared helpers in new `yahoo_session_v2.py`): daily closes, risk-free rate, dividend yield, earnings calendar, look-through holdings, and the option chains (order flipped to match). Trying the proven-dead transport first would just burn a failed crumb fetch on every call. All calls stay timeout-bounded (15s/request); a slow failure is still never retried; if curl_cffi is unavailable the app degrades to plain-only. Fallback labels, duplicate-ticker merge, archive fallback and per-tool stamps unchanged.

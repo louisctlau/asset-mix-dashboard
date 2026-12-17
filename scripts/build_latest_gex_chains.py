@@ -9,7 +9,12 @@ charts render from yesterday's close instead of failing — the apps
 fall back to this file and label the charts "as of <date> close".
 
 Columns: snapshot_date, ticker, expiry, option_type, strike, bid, ask,
-volume, open_interest, iv, delta, gamma, theta, vega, underlying_price.
+volume, open_interest, iv, delta, gamma, theta, vega, underlying_price,
+fetched_at_utc. The fetched_at_utc stamp (added 2026-12-17) lets the
+apps caption the archive with its actual snapshot time — the file is
+rebuilt hourly intraday, so a date-only label implied a close snapshot
+that might be minutes old. Older archive parquets without the column
+build with NULLs and consumers fall back to date-only labels.
 The greek columns are the archive's model/CBOE values; callers map
 delta/gamma/theta/vega onto their own cboe_* names.
 
@@ -34,7 +39,7 @@ OUT = REPO / "data" / "latest_gex_chains.csv"
 
 COLS = ["snapshot_date", "ticker", "expiry", "option_type", "strike",
         "bid", "ask", "volume", "open_interest", "iv", "delta", "gamma",
-        "theta", "vega", "underlying_price"]
+        "theta", "vega", "underlying_price", "fetched_at_utc"]
 
 
 def main() -> None:
@@ -46,7 +51,9 @@ def main() -> None:
     files = sorted(glob.glob(str(Path(args.archive) / "chains_*.parquet")))
     if not files:
         raise SystemExit(f"no archive parquet files in {args.archive}")
-    cols = ", ".join(COLS)
+    have = {r[0] for r in duckdb.query(
+        f"DESCRIBE SELECT * FROM '{files[-1]}'").fetchall()}
+    cols = ", ".join(c if c in have else f"NULL AS {c}" for c in COLS)
     df = duckdb.query(
         f"SELECT {cols} FROM '{files[-1]}'").fetchdf()
     snap = str(df["snapshot_date"].iloc[0])

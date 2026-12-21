@@ -1,5 +1,9 @@
 # Changelog — Portfolio Lab
 
+## 2026-12-21 — Fake holiday/weekend points removed from options history
+
+- The hourly archive had snapshotted prior closes on non-session days, stamping them with the holiday/weekend date: Thanksgiving Nov 26, 2026 (12 ticker rows; SPY spot identical to Nov 25 but net GEX/IV distorted by one-day-shorter expiry math) and Saturday Oct 10, 2026 (7 rows, open interest identical to Oct 9). Both parquets were moved out of the archive and `data/options_history.csv` rebuilt from the remaining archive (516 → 504 → 497 rows; diffs were exactly the fake rows). The archive and GEX-feed jobs now skip NYSE holidays entirely (step-0 session check), so this cannot recur. app.py unchanged (md5 verified identical to remote before push).
+
 ## 2026-12-17 — latest_gex_chains.csv carries fetched_at_utc (archive caption honesty)
 
 - `scripts/build_latest_gex_chains.py` now includes the archive's `fetched_at_utc` column in data/latest_gex_chains.csv. The file is rebuilt hourly intraday, but consumers could only caption it with the snapshot DATE, implying a close snapshot that might be minutes old; USMS now captions the actual snapshot time in ET. Older archive parquets without the column build with NULLs (consumers fall back to date-only). Extra column is additive — existing readers select by name.

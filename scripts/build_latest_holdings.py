@@ -21,9 +21,11 @@ Columns: as_of, ticker, row_type, symbol, name, pct
 Reads:  live Yahoo Finance (yfinance funds_data) for SPY, QQQ, IWM.
 Writes: <repo>/data/latest_holdings.csv (overwrites; rerunnable).
 
-A ticker that returns no holdings is skipped with a warning — never
-faked. If NO ticker returns holdings, exits non-zero and leaves any
-existing snapshot untouched. Called by scripts/build_latest_gex_chains.py
+All-or-nothing (2026-12-28, audit item 10): if ANY of SPY/QQQ/IWM
+returns no holdings, exits non-zero and leaves any existing
+snapshot untouched — a partial snapshot must not overwrite a good
+one (the as_of label would claim freshness for missing tickers).
+Writes are atomic (temp + rename). Called by scripts/build_latest_gex_chains.py
 so the 17:00 archive job refreshes it daily without a cron change;
 also runnable standalone.
 
@@ -31,7 +33,9 @@ Requires yfinance — run with the USMS venv python
 (~/workspace/projects/us-market-sentiment/.venv/bin/python); system
 python3 does not have it.
 """
+import os
 import sys
+import tempfile
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -48,8 +52,8 @@ TICKERS = ["SPY", "QQQ", "IWM"]
 def build(out: Path = OUT) -> tuple[Path, str, list[str]]:
     """Fetch holdings + sectors for TICKERS, write the snapshot CSV.
 
-    Returns (path, as_of, tickers_written). Raises RuntimeError if no
-    ticker returned holdings (existing file left untouched).
+    Returns (path, as_of, tickers_written). Raises RuntimeError if
+    any ticker returned no holdings (existing file left untouched).
     """
     import lookthrough_v3 as lt
 
@@ -59,9 +63,9 @@ def build(out: Path = OUT) -> tuple[Path, str, list[str]]:
     for ticker in TICKERS:
         info = lt.fetch_ticker_info(ticker)
         if info.get("kind") != "fund" or info.get("holdings") is None:
-            print(f"WARNING: no holdings for {ticker} — skipped, "
-                  "not faked", file=sys.stderr)
-            continue
+            raise RuntimeError(
+                f"no holdings for {ticker} — refusing to overwrite "
+                "the snapshot with a partial one")
         for _, r in info["holdings"].iterrows():
             rows.append({"as_of": as_of, "ticker": ticker,
                          "row_type": "holding", "symbol": r["symbol"],
@@ -71,13 +75,27 @@ def build(out: Path = OUT) -> tuple[Path, str, list[str]]:
                          "row_type": "sector", "symbol": "",
                          "name": sec, "pct": float(w)})
         written.append(ticker)
-    if not written:
-        raise RuntimeError("no holdings fetched for any ticker; "
-                           "snapshot not written")
+    if written != TICKERS:
+        raise RuntimeError(
+            f"holdings fetched for {written}, expected {TICKERS}; "
+            "snapshot not written")
     df = pd.DataFrame(rows, columns=["as_of", "ticker", "row_type",
                                      "symbol", "name", "pct"])
     out.parent.mkdir(parents=True, exist_ok=True)
-    df.to_csv(out, index=False)
+    fd, tmp = tempfile.mkstemp(dir=out.parent,
+                               prefix=out.name + ".tmp.")
+    os.close(fd)
+    try:
+        df.to_csv(tmp, index=False)
+        with open(tmp, "rb") as fh:
+            os.fsync(fh.fileno())
+        os.replace(tmp, out)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     print(f"wrote {out}: {len(df)} rows, as of {as_of}, "
           f"tickers {written}")
     return out, as_of, written

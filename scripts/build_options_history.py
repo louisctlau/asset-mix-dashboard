@@ -22,12 +22,24 @@ Reads:  <archive>/data/chains_YYYY-MM-DD.parquet
         (override with --archive DIR)
 Writes: <repo>/data/options_history.csv  (overwrites; rerunnable)
 
+Robustness (2026-12-28, audit item 10): every archive snapshot_date
+must be an in-coverage NYSE session day matching its filename (a
+holiday/weekend parquet would otherwise add a fake history point —
+the Nov 26 / Oct 10, 2026 incidents), the latest date must carry
+all 12 tickers, and the rebuilt CSV must not lose rows or dates vs
+the existing one. Any failure leaves the existing CSV
+byte-identical and exits non-zero. Writes are atomic under a file
+lock; guard helpers come from the archive directory
+(archive_guard.py) and the bot calendar, fail-closed.
+
 Requires duckdb (pyarrow is broken in this env).
 """
 import argparse
 import glob
-import os
+import importlib.util
+import re
 import sys
+from datetime import date
 from pathlib import Path
 
 import duckdb
@@ -43,19 +55,60 @@ OUT = REPO / "data" / "options_history.csv"
 COLS = ["snapshot_date", "ticker", "expiry", "option_type", "strike",
         "open_interest", "gamma", "iv", "underlying_price"]
 
+EXPECTED_TICKERS = ["NVDA", "AMD", "MU", "AAPL", "META", "GOOG", "SPY",
+                    "QQQ", "IWM", "SPX", "RUT", "NDX"]
 
-def load_archive(archive: Path) -> pd.DataFrame:
+
+def _load_guard(archive_dir: Path):
+    """Import archive_guard.py from beside the archive data dir."""
+    guard_path = archive_dir.parent / "archive_guard.py"
+    if not guard_path.is_file():
+        raise RuntimeError(
+            f"archive guard not found at {guard_path} — refusing to "
+            "build/publish without validation (fail-closed)")
+    spec = importlib.util.spec_from_file_location("archive_guard",
+                                                  guard_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def load_archive(archive: Path, guard=None, cal=None) -> pd.DataFrame:
     files = sorted(glob.glob(str(archive / "chains_*.parquet")))
     if not files:
-        raise SystemExit(f"no archive parquet files in {archive}")
+        raise RuntimeError(f"no archive parquet files in {archive}")
     parts = []
     for f in files:
+        m = re.search(r"chains_(\d{4}-\d{2}-\d{2})\.parquet$", f)
+        if not m:
+            raise RuntimeError(f"cannot parse date from {f}")
+        filename_date = m.group(1)
+        if guard is not None:
+            # Fake-point guard: weekend/holiday or out-of-coverage
+            # snapshot dates refuse the whole build, loudly.
+            guard.require_session_date(
+                cal, date.fromisoformat(filename_date),
+                what=f"archive file {Path(f).name}")
         cols = ", ".join(COLS)
-        parts.append(duckdb.query(
-            f"SELECT {cols} FROM '{f}'").fetchdf())
+        part = duckdb.query(f"SELECT {cols} FROM '{f}'").fetchdf()
+        snaps = sorted({str(v)[:10]
+                        for v in part["snapshot_date"].unique()})
+        if snaps != [filename_date]:
+            raise RuntimeError(
+                f"{Path(f).name}: snapshot_date values {snaps} do "
+                f"not match filename date {filename_date}")
+        parts.append(part)
     df = pd.concat(parts, ignore_index=True)
     df["expiry"] = pd.to_datetime(df["expiry"])
     df["snapshot_date"] = pd.to_datetime(df["snapshot_date"]).dt.date
+    latest = df["snapshot_date"].max()
+    latest_tickers = sorted(
+        df.loc[df["snapshot_date"] == latest, "ticker"].unique())
+    if latest_tickers != sorted(EXPECTED_TICKERS):
+        raise RuntimeError(
+            f"latest archive date {latest} tickers {latest_tickers} "
+            f"!= expected {sorted(EXPECTED_TICKERS)} — partial "
+            "archive, refusing to rebuild history from it")
     return df
 
 
@@ -145,31 +198,65 @@ def per_ticker_day(g: pd.DataFrame) -> dict | None:
             "pc_oi": pc_oi if np.isfinite(pc_oi) else ""}
 
 
-def main() -> None:
+
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--archive", default=str(DEFAULT_ARCHIVE))
     ap.add_argument("--out", default=str(OUT))
-    args = ap.parse_args()
-
-    df = load_archive(Path(args.archive))
-    rows = []
-    for (_, _), g in df.groupby(["snapshot_date", "ticker"], sort=True):
-        r = per_ticker_day(g)
-        if r:
-            rows.append(r)
-    out = pd.DataFrame(rows, columns=["date", "ticker", "net_gex_m",
-                                      "gamma_flip", "call_wall", "put_wall",
-                                      "atm_iv", "spot", "put_oi", "call_oi",
-                                      "pc_oi"])
-    out = out.sort_values(["ticker", "date"]).reset_index(drop=True)
-    Path(args.out).parent.mkdir(parents=True, exist_ok=True)
-    out.to_csv(args.out, index=False)
-    n_dates = out["date"].nunique()
-    print(f"wrote {args.out}: {len(out)} rows, "
-          f"{n_dates} dates "
-          f"({out['date'].min()} -> {out['date'].max()}), "
-          f"tickers {sorted(out['ticker'].unique())}")
+    args = ap.parse_args(argv)
+    archive = Path(args.archive)
+    out_path = Path(args.out)
+    try:
+        guard = _load_guard(archive)
+        cal = guard.load_calendar()
+        with guard.file_lock(out_path.parent
+                             / ".build_options_history.lock"):
+            df = load_archive(archive, guard=guard, cal=cal)
+            rows = []
+            for (_, _), g in df.groupby(["snapshot_date", "ticker"],
+                                        sort=True):
+                r = per_ticker_day(g)
+                if r:
+                    rows.append(r)
+            out = pd.DataFrame(
+                rows, columns=["date", "ticker", "net_gex_m",
+                               "gamma_flip", "call_wall", "put_wall",
+                               "atm_iv", "spot", "put_oi", "call_oi",
+                               "pc_oi"])
+            if out.empty:
+                raise RuntimeError("history build produced no rows")
+            out = out.sort_values(["ticker", "date"]).reset_index(
+                drop=True)
+            if out_path.exists():
+                try:
+                    existing = pd.read_csv(out_path,
+                                           usecols=["date", "ticker"])
+                except Exception as e:  # noqa: BLE001
+                    raise RuntimeError(
+                        f"existing {out_path.name} unreadable ({e}) "
+                        "— refusing to overwrite it blind") from e
+                lost_dates = (set(existing["date"].astype(str))
+                              - set(out["date"].astype(str)))
+                if lost_dates or len(out) < len(existing):
+                    raise RuntimeError(
+                        f"rebuilt history would lose data: "
+                        f"{len(out)} rows vs {len(existing)} existing, "
+                        f"lost dates {sorted(lost_dates)} — refusing "
+                        "to overwrite")
+            guard.atomic_write_via(
+                out_path, lambda tmp: out.to_csv(tmp, index=False))
+            n_dates = out["date"].nunique()
+            print(f"wrote {out_path}: {len(out)} rows, "
+                  f"{n_dates} dates "
+                  f"({out['date'].min()} -> {out['date'].max()}), "
+                  f"tickers {sorted(out['ticker'].unique())}")
+            return 0
+    except Exception as e:  # noqa: BLE001 - loud, existing CSV kept
+        print(f"BUILD REFUSED/FAILED: {e} — existing "
+              f"{out_path.name} untouched; do not push",
+              file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

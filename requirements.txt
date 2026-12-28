@@ -1,7 +1,14 @@
-streamlit>=1.47,<2
-yfinance>=0.2.40,<2
-curl-cffi>=0.7,<1
-pandas>=2.2,<4
-numpy>=1.24,<3
-plotly>=5.18,<8
-requests>=2.31,<3
+# Pinned 2026-12-28 (Tier 2 item 14) to the known-good versions
+# installed and verified locally (~/st-venv; AppTest + tests/ green
+# on exactly these). Previously wide ranges meant a Streamlit Cloud
+# rebuild could jump minors silently. These pins freeze the current
+# resolution — no version is upgraded beyond what the old ranges
+# already allowed a redeploy to pull. Bump deliberately, re-verify
+# with AppTest + pytest, and update this comment.
+streamlit==1.67.0
+yfinance==1.9.0
+curl-cffi==0.17.1
+pandas==3.1.1
+numpy==2.5.5
+plotly==7.1.0
+requests==2.34.2

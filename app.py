@@ -178,6 +178,79 @@ if _stale:
           "and history panels are frozen at those dates.")
 
 
+# Failure-caching discipline (2026-12-28, Tier 2 item 9): a fallback
+# value (rf=4%, q=0, no earnings date, missing snapshot) must never be
+# cached by st.cache_data as if it were a success — previously the
+# rf/div-yield/earnings fallbacks and a failed holdings-snapshot read
+# were pinned for the full 24h TTL, so one Yahoo 429 at 09:00 froze
+# labelled-but-wrong inputs all day with no way to force a retry.
+# The pattern (same as USMS): the cached loader raises on failure
+# (exceptions are never cached), the wrapper below renders the
+# fallback now and remembers the failure in a short negative cache
+# so widget reruns don't re-hammer Yahoo's crumb flow on every click;
+# after _FAIL_RETRY_S the next visit retries, and ↻ Refresh (below)
+# clears both caches immediately. Successful loads keep their TTLs
+# (closes/rf/div-yield/earnings/look-through 24h, chains/archive
+# 15 min) — only failures stopped being pinned.
+_FAIL_RETRY_S = 120
+# Process-wide Refresh throttle: the button clears shared caches, so
+# without a floor every visitor could force a full Yahoo refetch
+# burst at will (the crumb pressure the impersonated-session +
+# negative-cache discipline exists to avoid). One forced refresh per
+# _REFRESH_MIN_INTERVAL_S across all sessions; a click inside the
+# window is told the data was just refreshed instead of refetching.
+_REFRESH_MIN_INTERVAL_S = 120
+
+
+@st.cache_resource(show_spinner=False)
+def _freshness_state() -> dict:
+    """Process-wide failure/refresh state. This must NOT be a plain
+    module global: Streamlit re-executes app.py top-to-bottom on
+    every rerun, so a module-level dict/timestamp would reset on
+    each widget change — the negative cache would never span two
+    reruns and the Refresh throttle would never throttle.
+    cache_resource is the process-wide singleton that survives
+    reruns and is shared across sessions (matching the shared
+    st.cache_data loaders it guards)."""
+    return {"fail_cache": {}, "last_refresh": 0.0}
+
+
+_fail_cache: dict = _freshness_state()["fail_cache"]
+
+
+def _fallback_load(key, loader, fallback):
+    """Run a raise-on-failure cached loader; render `fallback` on
+    failure, negative-cached for _FAIL_RETRY_S (see above)."""
+    ent = _fail_cache.get(key)
+    if ent is not None and time.monotonic() - ent[0] < _FAIL_RETRY_S:
+        return ent[1]
+    try:
+        value = loader()
+    except Exception:  # noqa: BLE001 - degraded value, labelled by caller
+        _fail_cache[key] = (time.monotonic(), fallback)
+        return fallback
+    _fail_cache.pop(key, None)
+    return value
+
+
+def _raise_load(key, loader):
+    """Run a raise-on-failure cached loader for callers that already
+    handle the exception (archive fallback, uncovered ticker). The
+    failure is negative-cached for _FAIL_RETRY_S so reruns inside the
+    window re-raise instantly instead of refetching; ↻ Refresh
+    clears it."""
+    ent = _fail_cache.get(key)
+    if ent is not None and time.monotonic() - ent[0] < _FAIL_RETRY_S:
+        raise RuntimeError(ent[1])
+    try:
+        value = loader()
+    except Exception as e:  # noqa: BLE001 - re-raised for the caller
+        _fail_cache[key] = (time.monotonic(), str(e))
+        raise
+    _fail_cache.pop(key, None)
+    return value
+
+
 @st.cache_data(ttl=86400, show_spinner=False)
 def load_closes(tickers: tuple, period: str) -> pd.DataFrame:
     """Adjusted closes (dividends reinvested) for the given tickers.
@@ -239,16 +312,24 @@ def load_closes(tickers: tuple, period: str) -> pd.DataFrame:
 
 
 @st.cache_data(ttl=900, show_spinner=False)
-def load_chain_bundle(ticker: str):
-    """Live option chain + underlying + fetch time + source (15-min cache).
-
-    Raises RuntimeError on fetch failure or an empty chain (never cached,
-    so the next visit retries fresh).
-    """
+def _load_chain_bundle_cached(ticker: str):
     chain, spot, src = chains.fetch_chain(ticker)
     if chain.empty or spot is None:
         raise RuntimeError(f"No chain data for {ticker}")
     return chain, spot, datetime.now(timezone.utc), src
+
+
+def load_chain_bundle(ticker: str):
+    """Live option chain + underlying + fetch time + source (15-min cache).
+
+    Raises RuntimeError on fetch failure or an empty chain. The
+    failure is never cached for the TTL, but is negative-cached for
+    _FAIL_RETRY_S so expiry-select reruns don't refetch a dead Yahoo
+    path on every click; callers fall back to the archive meanwhile
+    and ↻ Refresh retries immediately.
+    """
+    return _raise_load(("chain", ticker),
+                       lambda: _load_chain_bundle_cached(ticker))
 
 
 ARCHIVED_CHAIN_URL = ("https://raw.githubusercontent.com/louisctlau/"
@@ -258,11 +339,7 @@ ARCHIVED_HOLDINGS_URL = ("https://raw.githubusercontent.com/louisctlau/"
 
 
 @st.cache_data(ttl=900, show_spinner=False)
-def _read_archived_chain_frame():
-    """Full archived-chain frame (~14 MB), downloaded/parsed once per
-    15-min window and sliced per ticker by load_archived_chain —
-    previously every ticker re-downloaded and re-parsed the whole CSV.
-    Returns None when neither source reads."""
+def _read_archived_chain_frame_cached():
     for src in (ARCHIVED_CHAIN_URL,
                 Path(__file__).resolve().parent / "data"
                 / "latest_gex_chains.csv"):
@@ -272,7 +349,19 @@ def _read_archived_chain_frame():
                 return df
         except Exception:
             continue
-    return None
+    # Raise instead of returning None: a None return was cached for
+    # the full 15-min TTL as if it were a successful read.
+    raise RuntimeError("archived chain unreadable from both sources")
+
+
+def _read_archived_chain_frame():
+    """Full archived-chain frame (~14 MB), downloaded/parsed once per
+    15-min window and sliced per ticker by load_archived_chain —
+    previously every ticker re-downloaded and re-parsed the whole CSV.
+    Returns None when neither source reads; that failure is only
+    negative-cached for _FAIL_RETRY_S, then retried."""
+    return _fallback_load(("archived_chain_frame",),
+                          _read_archived_chain_frame_cached, None)
 
 
 def load_archived_chain(ticker: str):
@@ -317,13 +406,7 @@ def load_archived_chain(ticker: str):
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
-def risk_free_rate() -> tuple[float, bool]:
-    """(3M T-bill yield as a fraction, is_fallback).
-
-    4% on any failure, flagged so the UI can label it as a fallback
-    instead of printing it as a measured T-bill yield. Two transports
-    (2026-12-14): impersonated first — the plain session 429s.
-    """
+def _risk_free_rate_measured() -> tuple[float, bool]:
     for session in yahoo_sessions(15):
         try:
             hist = yf.Ticker("^IRX", session=session).history(period="5d")
@@ -333,10 +416,35 @@ def risk_free_rate() -> tuple[float, bool]:
                     return y, False
         except Exception:
             continue
-    return 0.04, True
+    raise RuntimeError("T-bill fetch failed on both transports")
+
+
+def risk_free_rate() -> tuple[float, bool]:
+    """(3M T-bill yield as a fraction, is_fallback).
+
+    4% on any failure, flagged so the UI can label it as a fallback
+    instead of printing it as a measured T-bill yield. The fallback
+    is negative-cached for _FAIL_RETRY_S only — it used to be cached
+    for the full 24h TTL as if measured. Two transports
+    (2026-12-14): impersonated first — the plain session 429s.
+    """
+    return _fallback_load(("risk_free_rate",),
+                          _risk_free_rate_measured, (0.04, True))
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
+def _div_yield_measured(ticker: str) -> tuple[float, bool]:
+    _, yahoo_sym = chains.resolve_ticker(ticker)
+    for session in yahoo_sessions(15):
+        try:
+            y = (yf.Ticker(yahoo_sym, session=session)
+                 .info.get("trailingAnnualDividendYield") or 0.0)
+            return min(max(float(y), 0.0), 0.25), False
+        except Exception:
+            continue
+    raise RuntimeError(f"dividend-yield fetch failed for {ticker}")
+
+
 def div_yield(ticker: str) -> tuple[float, bool]:
     """(trailing dividend yield as a fraction, is_fallback).
 
@@ -346,42 +454,41 @@ def div_yield(ticker: str) -> tuple[float, bool]:
     field, so q=0 for them (negligible except on long-dated delta) —
     that is a measured zero, not a fallback. Only a failed fetch is
     flagged: q=0 silently moves greeks on dividend payers, so the UI
-    labels it. Two transports (2026-12-14): impersonated first — the
-    plain session 429s.
+    labels it. The fallback is negative-cached for _FAIL_RETRY_S
+    only — it used to be cached for the full 24h TTL as if measured.
+    Two transports (2026-12-14): impersonated first — the plain
+    session 429s.
     """
-    _, yahoo_sym = chains.resolve_ticker(ticker)
-    for session in yahoo_sessions(15):
-        try:
-            y = (yf.Ticker(yahoo_sym, session=session)
-                 .info.get("trailingAnnualDividendYield") or 0.0)
-            return min(max(float(y), 0.0), 0.25), False
-        except Exception:
-            continue
-    return 0.0, True
+    return _fallback_load(("div_yield", ticker),
+                          lambda: _div_yield_measured(ticker),
+                          (0.0, True))
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
-def load_lookthrough(ticker: str) -> dict:
-    """Live holdings + sector weights for one ticker (24h cache).
-
-    Raises RuntimeError when Yahoo returns nothing for the ticker — a
-    failed fetch is never cached, so the next visit retries live
-    instead of serving the failure for a day. Callers fall back to the
-    daily holdings snapshot, then report the ticker uncovered.
-    """
+def _load_lookthrough_cached(ticker: str) -> dict:
     info = lt.fetch_ticker_info(ticker)
     if info.get("kind") == "unknown":
         raise RuntimeError(f"No holdings data for {ticker}")
     return info
 
 
-@st.cache_data(ttl=86400, show_spinner=False)
-def _read_holdings_snapshot():
-    """Full holdings snapshot (DataFrame, as-of date), or (None, None).
+def load_lookthrough(ticker: str) -> dict:
+    """Live holdings + sector weights for one ticker (24h cache).
 
-    Reads the CSV the daily archive job pushes
-    (data/latest_holdings.csv); local copy as fallback.
+    Raises RuntimeError when Yahoo returns nothing for the ticker — a
+    failed fetch is never cached for the TTL, so a later visit
+    retries live instead of serving the failure for a day; it is
+    negative-cached for _FAIL_RETRY_S so reruns inside the window
+    don't refetch every ticker on every widget change. Callers fall
+    back to the daily holdings snapshot, then report the ticker
+    uncovered. ↻ Refresh retries immediately.
     """
+    return _raise_load(("lookthrough", ticker),
+                       lambda: _load_lookthrough_cached(ticker))
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def _read_holdings_snapshot_cached():
     df = None
     for src in (ARCHIVED_HOLDINGS_URL,
                 Path(__file__).resolve().parent / "data"
@@ -392,9 +499,22 @@ def _read_holdings_snapshot():
         except Exception:
             df = None
     if df is None or df.empty or "ticker" not in df.columns:
-        return None, None
+        # Raise instead of returning (None, None): that return was
+        # cached for the full 24h TTL as if the snapshot had read.
+        raise RuntimeError("holdings snapshot unreadable")
     as_of = pd.to_datetime(df["as_of"].iloc[0]).date()
     return df, as_of
+
+
+def _read_holdings_snapshot():
+    """Full holdings snapshot (DataFrame, as-of date), or (None, None).
+
+    Reads the CSV the daily archive job pushes
+    (data/latest_holdings.csv); local copy as fallback. A failed
+    read is negative-cached for _FAIL_RETRY_S only, then retried.
+    """
+    return _fallback_load(("holdings_snapshot",),
+                          _read_holdings_snapshot_cached, (None, None))
 
 
 def load_archived_lookthrough(ticker: str):
@@ -428,17 +548,13 @@ def load_archived_lookthrough(ticker: str):
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
-def next_earnings(ticker: str):
-    """Next earnings date (datetime.date) via Yahoo calendar, or None.
-
-    Never raises. The date may be Yahoo's estimate for an unconfirmed
-    quarter — callers must label it as such. Two transports
-    (2026-12-14): impersonated first — the plain session 429s.
-    """
+def _next_earnings_measured(ticker: str):
     _, yahoo_sym = chains.resolve_ticker(ticker)
+    answered = False
     for session in yahoo_sessions(15):
         try:
             cal = yf.Ticker(yahoo_sym, session=session).calendar
+            answered = True
             dates = []
             if isinstance(cal, dict):
                 dates = list(cal.get("Earnings Date") or [])
@@ -453,7 +569,68 @@ def next_earnings(ticker: str):
                     return dd
         except Exception:
             continue
-    return None
+    if answered:
+        # Yahoo answered and published no date (index, unconfirmed
+        # quarter) — a measured None, cacheable for the TTL.
+        return None
+    raise RuntimeError(f"earnings-calendar fetch failed for {ticker}")
+
+
+def next_earnings(ticker: str):
+    """Next earnings date (datetime.date) via Yahoo calendar, or None.
+
+    Never raises. The date may be Yahoo's estimate for an unconfirmed
+    quarter — callers must label it as such. A failed fetch also
+    reads None, but is negative-cached for _FAIL_RETRY_S only — it
+    used to pin "no earnings date" for the full 24h TTL. Two
+    transports (2026-12-14): impersonated first — the plain session
+    429s.
+    """
+    return _fallback_load(("next_earnings", ticker),
+                          lambda: _next_earnings_measured(ticker), None)
+
+
+# ↻ Refresh (2026-12-28, Tier 2 item 9): Portfolio Lab had no way to
+# force freshness — closes/rf/div-yield/earnings/look-through sit in
+# 24h caches and chains/archive in 15-min ones, so a stale or
+# fallback value could only be waited out. The button clears the
+# data-loader caches (not the input-keyed compute caches — simulate/
+# stress/Monte Carlo/backtest recompute on their own when the inputs
+# change) plus the failure negative cache, then reruns once. It is
+# one-shot by construction: no session/process flag stays set, so
+# later loads return to the normal TTLs instead of bypassing them
+# until container restart (the USMS force-live bug, item 2). The
+# process-wide throttle above keeps repeated clicks — by anyone —
+# from bursting Yahoo crumb fetches; the impersonated-first
+# transport order and per-loader negative cache still apply to the
+# refetch itself.
+_REFRESH_CLEAR = (load_closes, _load_chain_bundle_cached,
+                  _read_archived_chain_frame_cached,
+                  _risk_free_rate_measured, _div_yield_measured,
+                  _load_lookthrough_cached,
+                  _read_holdings_snapshot_cached,
+                  _next_earnings_measured,
+                  _archived_chain_snapshot_date,
+                  _holdings_snapshot_date, ivh.load_history)
+if st.sidebar.button("↻ Refresh data", width="stretch"):
+    _now = time.monotonic()
+    _state = _freshness_state()
+    if _now - _state["last_refresh"] < _REFRESH_MIN_INTERVAL_S:
+        st.session_state["_refresh_note"] = (
+            "Data was refreshed moments ago — showing that fresh "
+            "fetch instead of refetching.")
+    else:
+        _state["last_refresh"] = _now
+        for _cached_fn in _REFRESH_CLEAR:
+            _cached_fn.clear()
+        _fail_cache.clear()
+        st.session_state["_refresh_note"] = (
+            "Caches cleared — data below is refetched fresh "
+            "(Yahoo quotes ~15 min delayed).")
+    st.rerun()
+_refresh_note = st.session_state.pop("_refresh_note", None)
+if _refresh_note:
+    st.sidebar.caption(_refresh_note)
 
 
 @st.cache_data(show_spinner=False)
@@ -1697,10 +1874,11 @@ if _hist_date is not None:
                        "delayed, cached ≤15 min (up to ~30 min old)")
     elif _closes_asof is not None:
         _price_note = (f"prices are Yahoo Finance daily closes through "
-                       f"{_closes_asof:%b %d, %Y}, cached up to 24h")
+                       f"{_closes_asof:%b %d, %Y}, cached up to 24h "
+                       "(↻ Refresh data forces a refetch)")
     else:
         _price_note = ("prices are Yahoo Finance daily closes, "
-                       "cached up to 24h")
+                       "cached up to 24h (↻ Refresh data forces a refetch)")
     st.sidebar.caption(
         f"Data as of {_hist_date:%b %d, %Y} · options archive (hourly); "
         f"{_price_note}"
